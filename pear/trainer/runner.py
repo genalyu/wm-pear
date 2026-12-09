@@ -8,7 +8,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from pear.agent_loop.manager import PearAgentLoopManager
 from pear.rollout.server import PearVLLMReplica
-from pear.trainer.trainer import PearTrainer
+from pear.trainer.trainer import PearAlternatingTrainer, PearTrainer
 from pear.utils.logging_utils import get_logger
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
@@ -91,4 +91,6 @@ class TrainingRunner(PearTaskRunner):
     """The runner of a training run: PEAR's trainer."""
 
     def build_trainer(self, config: DictConfig) -> PPOTrainer:
+        if config.trainer.v1.trainer_mode == "colocate_async":
+            return PearAlternatingTrainer(config=config)
         return PearTrainer(config=config)
