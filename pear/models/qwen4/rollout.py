@@ -1,6 +1,7 @@
 """PEAR video conditioning for the NVIDIA vLLM Qwen4 policy."""
 from collections import OrderedDict
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 
@@ -15,7 +16,6 @@ from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from pear.models.kernels import RolloutKernels
 from trstack.pear_video import PearVideoExpert, video_observation
 from .video_exchange import (
-    apply_video_residual,
     assistant_prefix,
     assistant_turns,
     exchange_layers,
@@ -93,31 +93,61 @@ class Qwen4VideoPolicy(Qwen4ExpForConditionalGeneration):
         if not getattr(config, 'pear_video_expert', None):
             raise ValueError('The rollout requires an initialized Qwen4 + video checkpoint')
         self.pear_hidden_size = int(config.text_config.hidden_size)
-        self.video_expert = PearVideoExpert(Path(os.environ['PEAR_VIDEO_BUNDLE']), self.pear_hidden_size, 'cuda')
+        self.tp_group = get_tp_group()
+        self.pear_video_leader = get_tensor_model_parallel_rank() == 0
+        bundle = Path(os.environ['PEAR_VIDEO_BUNDLE'])
+        bundle_config = json.loads((bundle / 'transformer/config.json').read_text())
+        self.pear_video_depth = int(bundle_config['num_layers'])
+        self.video_expert = (
+            PearVideoExpert(bundle, self.pear_hidden_size, 'cuda') if self.pear_video_leader else None
+        )
+        if self.video_expert is not None and len(self.video_expert.world.attn) != self.pear_video_depth:
+            raise ValueError('The N0 video checkpoint depth does not match its configuration')
+
+    def load_weights(self, weights):
+        if not self.pear_video_leader:
+            weights = ((name, tensor) for name, tensor in weights
+                       if not name.startswith(('model.video_expert.', 'video_expert.')))
+        return super().load_weights(weights)
 
     def forward(self, *args, pear_video_turns=(), **kwargs):
         if not pear_video_turns:
             return super().forward(*args, **kwargs)
 
         model = self.language_model.model
-        expert = self.video_expert
-        observations = expert.observations(pear_video_turns)
+        group = self.tp_group
         sp = model.use_hc_sequence_parallel
         rank = get_tensor_model_parallel_rank() if sp else 0
-        group = get_tp_group().device_group if sp else None
+        expert = self.video_expert
+        observations = expert.observations(pear_video_turns) if expert is not None else ()
+        if expert is not None:
+            compact_observations = [
+                (index, prepared, state) for index, (_, prepared, state) in enumerate(observations)
+            ]
 
         def exchange(block):
             def hook(layer, inputs, output):
                 residual, mlp_output, injection = output
                 combined = layer.mlp_hyper_connection.combine(residual, mlp_output, injection)
-                result = apply_video_residual(
-                    expert, block, combined, observations, self.pear_hidden_size,
-                    sequence_offset=rank * combined.shape[0], sequence_group=group,
-                )
-                return residual + (result - combined), mlp_output, injection
+                streams = combined.reshape(-1, combined.shape[-1] // self.pear_hidden_size, self.pear_hidden_size)
+                positions = torch.tensor([position for position, _ in pear_video_turns], device=combined.device)
+                positions -= rank * streams.shape[0]
+                owns_position = (positions >= 0) & (positions < streams.shape[0])
+                selected = positions.clamp(0, streams.shape[0] - 1)
+                control = streams.index_select(0, selected).mean(dim=1) * owns_position[:, None]
+                if sp:
+                    control = group.all_reduce(control)
+                if expert is not None:
+                    _, delta = expert.deltas(block, control, compact_observations)
+                    delta = delta.to(control).contiguous()
+                else:
+                    delta = torch.empty_like(control)
+                delta = group.broadcast(delta, src=0)
+                delta = (delta * owns_position[:, None]).repeat(1, streams.shape[1])
+                return residual.index_add(0, selected, delta.to(residual)), mlp_output, injection
             return hook
 
-        layers = exchange_layers(len(model.layers), len(expert.world.attn))
+        layers = exchange_layers(len(model.layers), self.pear_video_depth)
         with ExitStack() as hooks:
             for i, block in layers.items():
                 hooks.enter_context(model.layers[i].register_forward_hook(exchange(block)))
