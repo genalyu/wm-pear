@@ -14,6 +14,7 @@ test -d "$PEAR_N0_SOURCE/n0_twam"
 export WORK_DIR="$PEAR_RUNTIME_ROOT/pear-rl"
 export LOCAL_DIR="$PEAR_RUNTIME_ROOT/cluster"
 export VERL_ENV="$WORK_DIR/envs/verl"
+export PYTHONPYCACHEPREFIX="$PEAR_RUNTIME_ROOT/pycache"
 export MODEL_FILE="$root/examples/models/qwen4_video_pear/qwen4_video.sh"
 export PEAR_QWEN4_PROCESSOR="$PEAR_PROJECT_ROOT/models/Qwen4-35B-A3B"
 export MODEL="$PEAR_PROJECT_ROOT/models/Qwen4-35B-A3B-PEAR-video"
@@ -52,6 +53,7 @@ exec bash "$root/examples/models/qwen3_8_27b_pear/train/run_stage1.sh" \
   "trainer.checkpoint_callback_class=pear.trainer.cos_commit.COSCheckpointCallback" \
   "actor_rollout_ref.actor.checkpoint.async_save=true" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.MODELING_BACKEND=hf" \
+  "++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPYCACHEPREFIX=$PYTHONPYCACHEPREFIX" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.PEAR_WANDB_KEY_FILE=$PEAR_RUNTIME_ROOT/wandb-key" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH='$root/pear/utils/sitecustomize:$PEAR_RUNTIME_ROOT/vllm-image-site:$root:$PEAR_RUNTIME_ROOT/verl:$PEAR_TR_ROOT:$PEAR_N0_SOURCE'" \
   "${wandb_env[@]}" "${resume[@]}" "$@"
