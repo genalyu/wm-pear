@@ -57,6 +57,7 @@ exec bash "$root/examples/models/qwen3_8_27b_pear/train/run_stage1.sh" \
   "trainer.default_hdfs_dir=$RUN/ckpt" \
   "trainer.checkpoint_callback_class=pear.trainer.cos_commit.COSCheckpointCallback" \
   "actor_rollout_ref.actor.checkpoint.async_save=true" \
+  "++ray_kwargs.ray_init.runtime_env.env_vars.PEAR_ROLLOUT_SLEEP_DIR=$PEAR_RUNTIME_ROOT/rollout-sleep" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.LIBRARY_PATH=$cuda_lib" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.MODELING_BACKEND=hf" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPYCACHEPREFIX=$PYTHONPYCACHEPREFIX" \

@@ -2,7 +2,9 @@
 from collections import OrderedDict
 from contextlib import ExitStack
 import json
+import mmap
 import os
+import tempfile
 from pathlib import Path
 
 import torch
@@ -154,6 +156,23 @@ class Qwen4VideoPolicy(Qwen4ExpForConditionalGeneration):
             return super().forward(*args, **kwargs)
 
 
+def install_ssd_sleep_backups(directory: str) -> None:
+    """Keep vLLM sleep backups in reclaimable SSD-backed pages."""
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    Path(directory).mkdir(parents=True, exist_ok=True)
+
+    def create_backup(size_in_bytes: int) -> torch.Tensor:
+        # Unlink on close. The shared mapping keeps the file alive until the
+        # allocator drops the tensor, including when a worker exits.
+        with tempfile.TemporaryFile(dir=directory) as backing:
+            os.posix_fallocate(backing.fileno(), 0, size_in_bytes)
+            mapping = mmap.mmap(backing.fileno(), size_in_bytes, access=mmap.ACCESS_WRITE)
+        return torch.frombuffer(mapping, dtype=torch.uint8)
+
+    CuMemAllocator._create_cpu_backup = staticmethod(create_backup)
+
+
 class Qwen4VideoRolloutKernels(RolloutKernels):
     @classmethod
     def register(cls):
@@ -167,6 +186,9 @@ class Qwen4VideoRolloutKernels(RolloutKernels):
 
     @classmethod
     def install_worker(cls, vllm_config):
+        sleep_directory = os.environ.get("PEAR_ROLLOUT_SLEEP_DIR")
+        if sleep_directory:
+            install_ssd_sleep_backups(sleep_directory)
         cls.register()
 
     @classmethod
