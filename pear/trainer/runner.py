@@ -53,9 +53,15 @@ class PearTaskRunner(ABC):
                     )
             finally:
                 try:
-                    tracking = getattr(trainer, "logger", None)
-                    if tracking is not None:
-                        tracking.finish(exit_code=0 if fit_succeeded else 1)
+                    callback = getattr(trainer, "checkpoint_callback", None)
+                    close_checkpoint = getattr(callback, "close", None)
+                    try:
+                        if close_checkpoint is not None:
+                            close_checkpoint()
+                    finally:
+                        tracking = getattr(trainer, "logger", None)
+                        if tracking is not None:
+                            tracking.finish(exit_code=0 if fit_succeeded else 1)
                 finally:
                     tq.close()
 
