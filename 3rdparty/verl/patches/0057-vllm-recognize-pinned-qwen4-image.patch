@@ -1,0 +1,35 @@
+From 138ccb4a4dadc91f7fa07f392c7e283b1a2edc73 Mon Sep 17 00:00:00 2001
+From: genalyu <genalyu@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:08:12 +0800
+Subject: [PATCH] Recognize the pinned Qwen4 vLLM source build
+
+---
+ verl/third_party/vllm/__init__.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/verl/third_party/vllm/__init__.py b/verl/third_party/vllm/__init__.py
+index 505c902..fb71ece 100644
+--- a/verl/third_party/vllm/__init__.py
++++ b/verl/third_party/vllm/__init__.py
+@@ -31,6 +31,9 @@ package_name = "vllm"
+ package_version = get_version(package_name)
+ vllm_version = None
+ VLLM_SLEEP_LEVEL = 1
++# The pinned official Qwen4 image uses a source-build SCM version rather
++# than the vLLM release series, despite exposing the newer serving APIs.
++QWEN4_IMAGE_BUILD = "0.1.dev26393+gf247de72b"
+ 
+ if package_version is None:
+     if not is_sglang_available():
+@@ -43,7 +46,7 @@ elif is_npu_available:
+     VLLM_SLEEP_LEVEL = 1
+     from vllm import LLM
+     from vllm.distributed import parallel_state
+-elif vs.parse(package_version) >= vs.parse("0.18.0"):
++elif package_version == QWEN4_IMAGE_BUILD or vs.parse(package_version) >= vs.parse("0.18.0"):
+     vllm_version = package_version
+     VLLM_SLEEP_LEVEL = 2
+     from vllm import LLM
+-- 
+2.43.0
+

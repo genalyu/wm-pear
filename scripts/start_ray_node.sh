@@ -37,7 +37,7 @@ OBJECT_STORE_GB=${OBJECT_STORE_GB:-64}
 # shellcheck disable=SC2174  # the mode is for the directory named, not for the parents -p makes
 mkdir -p -m 700 "$LOCAL_DIR"
 export RAY_TMPDIR=${RAY_TMPDIR:-$LOCAL_DIR/ray}
-GPU_N=$(nvidia-smi -L | wc -l)
+GPU_N=${PEAR_NUM_GPUS:-$(nvidia-smi -L | wc -l)}
 RAY=$VERL_ENV/bin/ray
 # Ray's processes import from it: the sitecustomize.py that presizes the descriptor table, which the raylet and
 # gcs_server inherit
@@ -58,6 +58,9 @@ configure_gpu_machine() {
   RESOURCES="{\"$ROLE\": $GPU_N}"
   if [ "$ROLE" = rollout ]; then
     RESOURCES="{\"rollout\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE}"
+  fi
+  if [ "${PEAR_COLOCATE_GPU_ROLES:-0}" = 1 ]; then
+    RESOURCES="{\"trainer\": $GPU_N, \"rollout\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE}"
   fi
   # Ray's workers bind ports 10002-19999 by default, which the ephemeral range can cover: a port picked with bind(0),
   # as verl's TCPStore master port, could then go to a worker that starts before the store binds it.
@@ -172,6 +175,9 @@ if [ -n "$HEAD_ADDRESS" ]; then
   CONNECT_ARGS=(--address="$HEAD_ADDRESS")
 fi
 mkdir -p "$RAY_TMPDIR"
+if [ -n "${PEAR_NODE_IP:-}" ]; then
+  CONNECT_ARGS+=(--node-ip-address="$PEAR_NODE_IP")
+fi
 PYTHONPATH=$RAY_PYTHONPATH exec "$RAY" start --block --disable-usage-stats \
   --num-cpus="$NUM_CPUS" \
   --num-gpus="$GPU_N" \
