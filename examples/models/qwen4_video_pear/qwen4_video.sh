@@ -47,11 +47,13 @@ MODEL_TRAINING_ARGS=(
   actor_rollout_ref.actor.veomni.ulysses_parallel_size=1
   "actor_rollout_ref.actor.veomni.fsdp_size=$((TRAINER_NNODES * GPUS_PER_NODE))"
   actor_rollout_ref.actor.veomni.param_offload=true
+  actor_rollout_ref.actor.veomni.broadcast_model_weights_from_rank0=true
   actor_rollout_ref.actor.veomni.optimizer_offload=true
   actor_rollout_ref.actor.veomni.optimizer_offload_step=true
   "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$MAX_MODEL_LEN"
   "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=$MAX_MODEL_LEN"
   '+transfer_queue.backend.SimpleStorage.required_node_resource=trainer'
+  "++ray_kwargs.ray_init.runtime_env.env_vars.PEAR_ADAM_STATE_DIR=$WORK_DIR/adam-state"
   "++ray_kwargs.ray_init.runtime_env.env_vars.PEAR_VIDEO_BUNDLE=$PEAR_VIDEO_BUNDLE"
   "++ray_kwargs.ray_init.runtime_env.env_vars.PEAR_QWEN4_PROCESSOR=$PEAR_QWEN4_PROCESSOR"
 )

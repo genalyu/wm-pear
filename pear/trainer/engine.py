@@ -5,6 +5,9 @@ from collections.abc import Callable
 from functools import partial
 from inspect import signature
 
+import os
+import tempfile
+
 import torch
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
@@ -467,9 +470,17 @@ class StreamedAdamW:
 
     @classmethod
     def zeros(cls, param: torch.Tensor) -> torch.Tensor:
-        """A zero state of the parameter in pinned host memory, with the parameter's placements."""
+        """Allocate zero moments on the host, with the parameter’s placements."""
         local = cls.local(param)
-        zeros = torch.zeros(local.shape, dtype=local.dtype, pin_memory=True)
+        state_dir = os.environ.get("PEAR_ADAM_STATE_DIR")
+        if state_dir and local.numel():
+            # A newly extended shared file reads as zeros. Unlink after mapping so
+            # the kernel reclaims the backing file on worker exit, including crashes.
+            with tempfile.NamedTemporaryFile(dir=state_dir) as backing:
+                zeros = torch.from_file(backing.name, shared=True, size=local.numel(),
+                                        dtype=local.dtype).reshape(local.shape)
+        else:
+            zeros = torch.zeros(local.shape, dtype=local.dtype, pin_memory=True)
         # the parameter's spec around the local zeros, as DTensor.to leaves a state (from_local would move a host tensor
         # to the mesh's device)
         return DTensor(zeros, param._spec, requires_grad=False) if isinstance(param, DTensor) else zeros
