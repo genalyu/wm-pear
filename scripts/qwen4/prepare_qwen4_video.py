@@ -55,7 +55,7 @@ def main():
             link = draft / name
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(os.path.relpath(base / name, output / name.parent))
-        expert_file = 'video-expert.safetensors'
+        expert_file = f'model-{len(names) + 1:05d}-of-{len(names) + 1:05d}.safetensors'
         save_file(weights, str(draft / expert_file), metadata={'format': 'pt'})
         index['weight_map'].update(dict.fromkeys(weights, expert_file))
         index['metadata']['total_size'] += sum(value.nbytes for value in weights.values())
