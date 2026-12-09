@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import dataclasses
 import gc
 from collections.abc import Callable
@@ -82,6 +83,11 @@ class PearVeOmniEngine(VeOmniEngineWithLMHead):
             # collection scans them, stalling the GPU's queue
             gc.collect()
             gc.freeze()
+
+        if os.environ.get("PEAR_ADAM_STATE_DIR"):
+            # Loading and broadcasting shards leaves temporary allocations in
+            # glibc arenas. Return unused pages before colocated rollout starts.
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
 
     def train_mode(self, **kwargs):
         return StreamedStepTrainModeCtx(self, **kwargs)
