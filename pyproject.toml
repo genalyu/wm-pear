@@ -81,6 +81,7 @@ pear-station = "pear.deploy.station.cli:main"
 # vLLM loads these first in each of its processes: the model of the rollout kernels rollout.kernels names, registered
 # before vLLM resolves it
 [project.entry-points."vllm.general_plugins"]
+pear_qwen4_video_kernels = "pear.models.qwen4.rollout:Qwen4VideoRolloutKernels.register"
 pear_qwen3_5_kernels = "pear.models.qwen3_5.rollout.rollout_kernels:Qwen3_5RolloutKernels.register"
 
 [tool.setuptools.packages.find]
