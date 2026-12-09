@@ -13,6 +13,7 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeCausalLMOut
 from pear.models.kernels import TrainingKernels
 from pear.models.policy_head import Fp32Head
 from trstack.pear_video import PearVideoExpert
+from .ngram import install_ngram_shards
 from .video_exchange import apply_video_residual, exchange_layers, packed_observations
 
 
@@ -124,6 +125,7 @@ class Qwen4VideoTrainingKernels(TrainingKernels):
         processor = AutoProcessor.from_pretrained(
             os.environ['PEAR_QWEN4_PROCESSOR'], trust_remote_code=True
         )
+        install_ngram_shards(module)
         install_video_path(module, processor, Path(os.environ['PEAR_VIDEO_BUNDLE']))
 
     @classmethod

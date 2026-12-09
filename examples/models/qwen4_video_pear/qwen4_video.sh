@@ -25,6 +25,7 @@ MODEL_ROLLOUT_ARGS=(
   "actor_rollout_ref.rollout.tensor_model_parallel_size=$TP"
   actor_rollout_ref.rollout.enable_sleep_mode=true
   actor_rollout_ref.rollout.free_cache_engine=true
+  +actor_rollout_ref.rollout.retain_weights_in_sleep=true
   actor_rollout_ref.rollout.enforce_eager=true
   '+actor_rollout_ref.rollout.custom.lmcache={enable: false}'
   actor_rollout_ref.rollout.kernels=pear.models.qwen4.rollout.Qwen4VideoRolloutKernels

@@ -257,6 +257,7 @@ class PearVeOmniEngine(VeOmniEngineWithLMHead):
                 if fqn.rpartition(".")[2] in self.OWN_UNIT_LEAVES
             }
 
+        names.update(getattr(module, "pear_extra_shard_modules", ()))
         return sorted(names)
 
     def _after_parallelize(self, module: torch.nn.Module) -> None:
