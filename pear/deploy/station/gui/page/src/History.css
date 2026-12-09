@@ -1,0 +1,38 @@
+.history-list button {
+  width: 100%;
+  justify-content: flex-start;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  padding: 18px 5px;
+  text-align: left;
+  color: var(--text-muted-warm);
+}
+.history-list button > div {
+  flex: 1;
+  min-width: 0;
+}
+.history-list strong {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.history-list span {
+  display: block;
+  font-size: 9px;
+  margin-top: 7px;
+  color: var(--text-hint);
+}
+.empty-small {
+  padding: 50px;
+  text-align: center;
+  color: var(--text-hint);
+  font-size: 12px;
+}
+.history-list .history-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 7px;
+}

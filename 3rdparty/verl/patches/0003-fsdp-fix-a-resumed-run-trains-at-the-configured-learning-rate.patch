@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [fsdp] fix: a resumed run trains at the configured learning
+ rate
+
+Loading a checkpoint restored the scheduler's base_lrs and the param groups' lr, so a resumed run trained
+at the checkpoint's learning rate instead of the configured one. FSDPEngine.load_checkpoint now sets them
+to the configured values at the restored schedule position.
+---
+ tests/workers/test_fsdp_resume_lr_on_cpu.py  | 109 +++++++++++++++++++
+ verl/utils/torch_functional.py               |  10 ++
+ verl/workers/engine/fsdp/transformer_impl.py |   4 +
+ 3 files changed, 123 insertions(+)
+ create mode 100644 tests/workers/test_fsdp_resume_lr_on_cpu.py
+
+diff --git a/tests/workers/test_fsdp_resume_lr_on_cpu.py b/tests/workers/test_fsdp_resume_lr_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b70ac52c185843ec29add7f279adfc2d25247066
+--- /dev/null
++++ b/tests/workers/test_fsdp_resume_lr_on_cpu.py
+@@ -0,0 +1,109 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++from torch.optim import Optimizer
++from torch.optim.lr_scheduler import LambdaLR
++
++from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
++from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
++
++TRAINED_LR = 1e-6  # the learning rate the checkpoint was trained with
++CONFIGURED_LR = 3e-6  # the learning rate the resumed run is configured with
++WARMUP_STEPS = 4
++TRAINING_STEPS = 20
++CHECKED_STEPS = 3  # steps compared after the resume
++
++
++def _build(lr: float, schedule: str = "constant", warmup_steps: int = WARMUP_STEPS) -> tuple[Optimizer, LambdaLR]:
++    optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=lr)
++    if schedule == "cosine":
++        return optimizer, get_cosine_schedule_with_warmup(optimizer, warmup_steps, TRAINING_STEPS)
++    return optimizer, get_constant_schedule_with_warmup(optimizer, warmup_steps)
++
++
++def _advance(optimizer: Optimizer, lr_scheduler: LambdaLR, steps: int) -> None:
++    for _ in range(steps):
++        optimizer.step()
++        lr_scheduler.step()
++
++
++def _resume(
++    monkeypatch,
++    trained: tuple,
++    configured: tuple,
++    restored_steps: int,
++    restores_optimizer: bool = True,
++    restores_scheduler: bool = True,
++) -> FSDPEngine:
++    """Build an engine as ``configured`` and load a checkpoint of a ``trained`` run taken after ``restored_steps``."""
++    trained_optimizer, trained_scheduler = _build(*trained)
++    _advance(trained_optimizer, trained_scheduler, restored_steps)
++    engine = object.__new__(FSDPEngine)
++    engine.optimizer, engine.lr_scheduler = _build(*configured)
++    engine._is_offload_param = engine._is_offload_optimizer = False
++
++    def restore(**kwargs):  # what the FSDP checkpoint manager does to the optimizer and the scheduler
++        if restores_optimizer:
++            engine.optimizer.load_state_dict(trained_optimizer.state_dict())
++        if restores_scheduler:
++            engine.lr_scheduler.load_state_dict(trained_scheduler.state_dict())
++
++    engine.checkpoint_manager = SimpleNamespace(load_checkpoint=restore)
++    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
++    engine.load_checkpoint("unused")
++    return engine
++
++
++def _assert_follows(engine: FSDPEngine, configured: tuple, position: int) -> None:
++    """Assert the engine's learning rates match a run built as ``configured`` from the start, from ``position`` on."""
++    reference_optimizer, reference_scheduler = _build(*configured)
++    _advance(reference_optimizer, reference_scheduler, position)
++    assert engine.optimizer.param_groups[0]["initial_lr"] == engine.lr_scheduler.base_lrs[0] == configured[0]
++    for _ in range(CHECKED_STEPS):
++        assert engine.optimizer.param_groups[0]["lr"] == pytest.approx(reference_optimizer.param_groups[0]["lr"])
++        _advance(engine.optimizer, engine.lr_scheduler, 1)
++        _advance(reference_optimizer, reference_scheduler, 1)
++
++
++@pytest.mark.parametrize("schedule", ["constant", "cosine"])
++@pytest.mark.parametrize("restored_steps", [2, 8])  # inside and after the warmup
++@pytest.mark.parametrize("configured_lr", [TRAINED_LR, CONFIGURED_LR])
++def test_a_resumed_engine_follows_the_configured_lr_from_the_restored_position(
++    monkeypatch, schedule, restored_steps, configured_lr
++):
++    engine = _resume(monkeypatch, (TRAINED_LR, schedule), (configured_lr, schedule), restored_steps)
++
++    _assert_follows(engine, (configured_lr, schedule), restored_steps)
++
++
++@pytest.mark.parametrize("restored_steps", [2, 8])  # inside and after the warmup
++@pytest.mark.parametrize(
++    "trained, restores_optimizer, restores_scheduler",
++    [
++        ((TRAINED_LR,), False, True),  # the optimizer state is not restored
++        ((TRAINED_LR,), True, False),  # the schedule is not restored: it starts over
++        ((0.0,), True, True),  # a checkpoint trained with lr 0
++        ((TRAINED_LR, "constant", 2 * WARMUP_STEPS), True, True),  # the configured warmup is shorter
++    ],
++)
++def test_a_resumed_engine_follows_the_configured_schedule_whatever_the_checkpoint_restores(
++    monkeypatch, restored_steps, trained, restores_optimizer, restores_scheduler
++):
++    engine = _resume(monkeypatch, trained, (CONFIGURED_LR,), restored_steps, restores_optimizer, restores_scheduler)
++
++    _assert_follows(engine, (CONFIGURED_LR,), restored_steps if restores_scheduler else 0)
+diff --git a/verl/utils/torch_functional.py b/verl/utils/torch_functional.py
+index c37b1c9a44e8b7b2ab0d4844406a946fc8d4f23e..dd11e509e9441ff0e3982c254b8a0cf9d562fca5 100644
+--- a/verl/utils/torch_functional.py
++++ b/verl/utils/torch_functional.py
+@@ -937,6 +937,16 @@ def get_wsd_schedule_with_warmup(
+     return LambdaLR(optimizer, lr_lambda, last_epoch)
+ 
+ 
++def apply_configured_lrs(optimizer: Optimizer, lr_scheduler: LambdaLR, configured_lrs: list[float]) -> None:
++    """Set a restored schedule's base learning rates to the configured ones, keeping its position."""
++    lr_scheduler.base_lrs = list(configured_lrs)
++    for group, base_lr, lr_lambda in zip(
++        optimizer.param_groups, lr_scheduler.base_lrs, lr_scheduler.lr_lambdas, strict=True
++    ):
++        group["initial_lr"] = base_lr
++        group["lr"] = base_lr * lr_lambda(lr_scheduler.last_epoch)  # what LambdaLR sets at the restored position
++
++
+ @contextmanager
+ def check_device_is_available():
+     """
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 6828cf284081948da729760d500d87905b490672..57e1f4e289ffdc5d825723239e5d6b604d1a0574 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -859,9 +859,13 @@ class FSDPEngine(BaseEngine):
+         if self._is_offload_param:
+             load_fsdp_model_to_gpu(self.module)
+ 
++        configured_lrs = list(self.lr_scheduler.base_lrs) if self.lr_scheduler is not None else None
+         self.checkpoint_manager.load_checkpoint(
+             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+         )
++        if configured_lrs is not None:
++            # the configured learning rates win over the checkpoint's; the restored schedule keeps its position
++            verl_F.apply_configured_lrs(self.optimizer, self.lr_scheduler, configured_lrs)
+ 
+         torch.distributed.barrier()
+         if self._is_offload_param:

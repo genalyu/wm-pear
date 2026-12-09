@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [trainer] refactor: the standalone replicas' config and start
+ as methods of the separate-async trainer
+
+_setup built the standalone config and its server manager inline. As _standalone_config and
+_create_standalone_server_manager, a subclass can start the replicas elsewhere, for example while the training
+engines initialize. Nothing changes by default.
+---
+ .../test_separate_async_step_switch_on_cpu.py | 11 +++++++
+ verl/trainer/ppo/v1/trainer_separate_async.py | 29 ++++++++++++-------
+ 2 files changed, 29 insertions(+), 11 deletions(-)
+
+diff --git a/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py b/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
+index f2fac4f9f52a72bab968cdbed250d1991b385fca..8085575942454be696d51b0ad0778631b2dc711e 100644
+--- a/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
++++ b/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
+@@ -677,3 +677,14 @@ def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monk
+         ("restore", 1),
+         ("clear", 1),
+     ]
++
++
++def test_setup_takes_the_standalone_server_manager_from_its_hook(monkeypatch):
++    trainer, created_configs, _ = _memory_budget_setup(monkeypatch, False, None)
++    standalone_server_manager = SimpleNamespace(get_replicas=lambda: ["standalone"])
++    trainer._create_standalone_server_manager = lambda: standalone_server_manager
++
++    trainer._setup()
++
++    assert trainer.standalone_server_manager is standalone_server_manager
++    assert created_configs == []
+diff --git a/verl/trainer/ppo/v1/trainer_separate_async.py b/verl/trainer/ppo/v1/trainer_separate_async.py
+index 9d62b89033be0f536cf26b5e1bcf410116aa8076..b4473bd20ce628a20aa5fccff001f7d0ffbfbf4c 100644
+--- a/verl/trainer/ppo/v1/trainer_separate_async.py
++++ b/verl/trainer/ppo/v1/trainer_separate_async.py
+@@ -157,17 +157,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+ 
+         # initialize standalone rollout
+         # TODO: make initialization parallel with super().init()
+-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
+-        # Standalone replicas have dedicated GPUs; keep their memory budget
+-        # separate from the hybrid replicas that share GPUs with training.
+-        standalone_config = deepcopy(self.config)
+-        standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
+-        standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
+-        if standalone_memory is not None:
+-            standalone_rollout_config.gpu_memory_utilization = standalone_memory
+-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
+-            config=standalone_config, start_rank=hybrid_num_replicas
+-        )
++        self.standalone_server_manager: LLMServerManager = self._create_standalone_server_manager()
+         rollout_config = self.config.actor_rollout_ref.rollout
+         if rollout_config.prometheus.enable:
+             server_addresses = (
+@@ -199,6 +189,23 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+                 f"rollout served by {len(self.standalone_server_manager.get_replicas())} standalone replicas only"
+             )
+ 
++    def _create_standalone_server_manager(self) -> LLMServerManager:
++        """Start the standalone replicas, their ranks after the hybrid replicas'."""
++        return LLMServerManager.create(
++            config=self._standalone_config(), start_rank=len(self.llm_server_manager.rollout_replicas)
++        )
++
++    def _standalone_config(self) -> DictConfig:
++        """The trainer's config with the standalone replicas' memory budget."""
++        # Standalone replicas have dedicated GPUs; keep their memory budget
++        # separate from the hybrid replicas that share GPUs with training.
++        standalone_config = deepcopy(self.config)
++        standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
++        standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
++        if standalone_memory is not None:
++            standalone_rollout_config.gpu_memory_utilization = standalone_memory
++        return standalone_config
++
+     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+         """Version-aware old_log_probs computation for Decoupled PPO.
+ 
