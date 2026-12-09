@@ -1,15 +1,55 @@
 """Training-side attachment for the native Transformers Qwen4 video policy."""
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from types import MethodType
 import os
 
+import torch
 from transformers import AutoProcessor
+from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeCausalLMOutputWithPast
 
 from pear.models.kernels import TrainingKernels
+from pear.models.policy_head import Fp32Head
 from trstack.pear_video import PearVideoExpert
 from .video_exchange import apply_video_residual, exchange_layers, packed_observations
+
+
+@dataclass
+class Qwen4PolicyOutput(Qwen4MoeCausalLMOutputWithPast):
+    log_probs: torch.Tensor | None = None
+    entropy: torch.Tensor | None = None
+    topk_log_probs: torch.Tensor | None = None
+
+
+def policy_forward(
+    self, input_ids=None, labels=None, temperature=1.0, shift_labels=None,
+    cu_seqlens=None, cu_seqlens_cpu=None, topk_labels=None, **kwargs,
+):
+    if cu_seqlens is not None:
+        kwargs['cu_seqlens'] = cu_seqlens
+    if cu_seqlens_cpu is not None:
+        kwargs['cu_seqlens_cpu'] = cu_seqlens_cpu
+    outputs = self.model(input_ids, **kwargs)
+    if shift_labels is None:
+        labels = labels if labels is not None else input_ids
+        if labels is None:
+            raise ValueError('The PEAR policy needs labels or input token IDs')
+        shift_labels = torch.roll(labels, shifts=-1, dims=-1)
+    ids = shift_labels.unsqueeze(-1)
+    if topk_labels is not None:
+        ids = torch.cat([ids, topk_labels.to(ids.dtype)], dim=-1)
+    log_probs, entropy = self.lm_head(
+        outputs[0].flatten(0, 1), ids=ids.flatten(0, 1), temperature=temperature,
+    )
+    log_probs = log_probs.view(ids.shape)
+    return Qwen4PolicyOutput(
+        log_probs=log_probs[..., 0].contiguous(),
+        entropy=entropy.view(shift_labels.shape),
+        topk_log_probs=None if topk_labels is None else log_probs[..., 1:],
+        hidden_states=outputs.hidden_states,
+    )
 
 
 def install_video_path(module, processor, bundle):
@@ -79,11 +119,8 @@ class Qwen4VideoTrainingKernels(TrainingKernels):
     @classmethod
     def install(cls, module, fp32_residual, use_fused_kernels, fused_kernels_backend):
         if use_fused_kernels:
-            from pear.models.qwen3_5.trainer.forward_with_torch_backend import ForwardWithTorchBackend
-            from pear.models.qwen3_5.trainer.head import Fp32Head
-
             Fp32Head.install(module.lm_head)
-            ForwardWithTorchBackend.install(type(module))
+            module.forward = MethodType(policy_forward, module)
         processor = AutoProcessor.from_pretrained(
             os.environ['PEAR_QWEN4_PROCESSOR'], trust_remote_code=True
         )
