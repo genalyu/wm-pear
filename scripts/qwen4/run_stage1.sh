@@ -19,6 +19,7 @@ export PYTHONPYCACHEPREFIX="$PEAR_RUNTIME_ROOT/pycache"
 # searches lib64 first when linking extensions.
 cuda_lib="$VERL_ENV/lib/python3.12/site-packages/nvidia/cu13/lib"
 test -r "$cuda_lib/libcudart.so"
+test -r "$cuda_lib/libnvrtc.so"
 export MODEL_FILE="$root/examples/models/qwen4_video_pear/qwen4_video.sh"
 export PEAR_QWEN4_PROCESSOR="$PEAR_PROJECT_ROOT/models/Qwen4-35B-A3B"
 export MODEL="${PEAR_QWEN4_POLICY:-$PEAR_PROJECT_ROOT/models/Qwen4-35B-A3B-PEAR-video}"
