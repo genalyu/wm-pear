@@ -6,8 +6,8 @@ source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
 : "${PEAR_QWEN4_PROCESSOR:?path to the official, verified Qwen4 snapshot}"
 : "${PEAR_TR_ROOT:?path to the TR checkout providing trstack}"
 
-# Sixteen GPUs in four TP4 placement bundles. The 8-GPU host fits two bundles.
-GPUS_PER_NODE=4
+# A physical node may provide multiple TP4 rollout replicas.
+GPUS_PER_NODE=${PEAR_GPUS_PER_NODE:-4}
 TP=4
 
 MODEL_ARGS=(

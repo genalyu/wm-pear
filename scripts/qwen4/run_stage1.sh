@@ -23,7 +23,9 @@ test -r "$cuda_lib/libnvrtc.so"
 export MODEL_FILE="$root/examples/models/qwen4_video_pear/qwen4_video.sh"
 export PEAR_QWEN4_PROCESSOR="$PEAR_PROJECT_ROOT/models/Qwen4-35B-A3B"
 export MODEL="${PEAR_QWEN4_POLICY:-$PEAR_PROJECT_ROOT/models/Qwen4-35B-A3B-PEAR-video}"
-export GPU=h100 TRAINER_NNODES=4 ROLLOUT_NNODES=4
+export GPU=h100
+export TRAINER_NNODES="${TRAINER_NNODES:-4}" ROLLOUT_NNODES="${ROLLOUT_NNODES:-4}"
+export PEAR_GPUS_PER_NODE="${PEAR_GPUS_PER_NODE:-4}"
 export LOGGER='["console","file","tensorboard","wandb"]'
 export PYTHONPATH="$PEAR_RUNTIME_ROOT/vllm-image-site:$root:$PEAR_RUNTIME_ROOT/verl:$PEAR_TR_ROOT:$PEAR_N0_SOURCE${PYTHONPATH:+:$PYTHONPATH}"
 
