@@ -1,0 +1,21 @@
+From 2b2ba90c78e1bd168475c7c3d541a3f50acfa33e Mon Sep 17 00:00:00 2001
+From: genalyu <genalyu@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:49:46 +0800
+Subject: [PATCH] Use the validated Qwen VL token builder for Qwen4 MoE
+
+---
+ verl/utils/tokenizer/continuous_token_wiring.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/verl/utils/tokenizer/continuous_token_wiring.py b/verl/utils/tokenizer/continuous_token_wiring.py
+index 928aa01..874a4dc 100644
+--- a/verl/utils/tokenizer/continuous_token_wiring.py
++++ b/verl/utils/tokenizer/continuous_token_wiring.py
+@@ -137,6 +137,7 @@ _MODEL_TYPE_TO_FAMILY: dict[str, ContinuousTokenModelFamily] = {
+     "qwen2_5_vl": ContinuousTokenModelFamily.QWEN25_VL,
+     "qwen3_vl": ContinuousTokenModelFamily.QWEN3_VL,
+     "qwen3_vl_moe": ContinuousTokenModelFamily.QWEN3_VL,
++    "qwen4_moe": ContinuousTokenModelFamily.QWEN3_VL,
+     "minimax_vl_01": ContinuousTokenModelFamily.MINIMAX_VL,
+     "kimi_vl": ContinuousTokenModelFamily.KIMI_VL,
+     "glm4v": ContinuousTokenModelFamily.GLM4V,
