@@ -46,7 +46,13 @@ turn. Use image paths relative to the JSONL file. Each future frame maps
 `rgb` and, when present, `tactile` to ordered lists of image paths. Supply
 complete causal VAE groups. For tactile data pass `--tactile-sensors` with the
 sensor names in order and put these views last in each observation.
-The objective adds assistant-token cross entropy and sensory flow matching.
+Train on prefixes from the same demonstration, including prefixes with
+previous observations and their actual actions. End each prefix with the
+action to learn. Match the rollout camera order, orientation and resolution.
+The processor renders the history and current observation with the rollout
+generation prompt before encoding the final answer separately. Only the last
+assistant completion contributes to action cross entropy. All observation
+turns contribute to sensory flow matching. Future clips never enter the prompt.
 The checkpoint contains the PEAR base and `model.n0.*` tensors.
 
 ## PEAR RL and verification status

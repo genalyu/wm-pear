@@ -1,6 +1,7 @@
 """PEAR Stage 0. Each example is one episode prefix and its observed future clips."""
 
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def example(row, processor, root, device):
             key: torch.from_numpy(np.stack([np.asarray(image(p)) for p in paths]))[None] for key, paths in files.items()
         }
 
-    messages = row["messages"]
+    messages = deepcopy(row["messages"])
     if messages[0]["role"] != "system" or messages[-1]["role"] != "assistant":
         raise ValueError("Expected a complete PEAR transcript ending with the demonstration")
     for message in messages:
@@ -31,18 +32,31 @@ def example(row, processor, root, device):
             for part in message["content"]:
                 if part["type"] == "image":
                     part["image"] = image(part["image"])
+    turns = sum(message["role"] == "assistant" for message in messages)
+    if len(row["future"]) != turns:
+        raise ValueError("Expected one future clip per assistant turn")
+
+    # Tokenize the prompt exactly as at rollout. In an empty reasoning block
+    # the tokenizer otherwise merges the first generated newline with the prompt.
+    history = messages[:-1]
     inputs = processor.apply_chat_template(
-        messages,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-        return_assistant_tokens_mask=True,
-        add_generation_prompt=False,
+        history, tokenize=True, return_dict=True, return_tensors="pt", add_generation_prompt=True
     )
-    mask = torch.as_tensor(inputs.pop("assistant_masks"), dtype=torch.bool).reshape_as(inputs.input_ids)
-    if not mask.any():
-        raise ValueError("The processor returned no assistant action tokens")
-    inputs["labels"] = inputs.input_ids.masked_fill(~mask, -100)
+    prompt = processor.apply_chat_template(history, tokenize=False, add_generation_prompt=True)
+    transcript = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    if not transcript.startswith(prompt):
+        raise ValueError("The demonstration does not extend the PEAR generation prompt")
+    answer = transcript[len(prompt) :].removesuffix("\n")
+    ids = processor.tokenizer.encode(answer, add_special_tokens=False, return_tensors="pt")
+    if not ids.numel() or processor.tokenizer.decode(ids[0]) != answer:
+        raise ValueError("Expected a lossless assistant completion")
+    # Each episode prefix supplies one action target. Old actions remain context.
+    inputs["labels"] = torch.cat([torch.full_like(inputs.input_ids, -100), ids], dim=1)
+    inputs["input_ids"] = torch.cat([inputs.input_ids, ids], dim=1)
+    for name in ("attention_mask", "mm_token_type_ids", "token_type_ids"):
+        if name in inputs:
+            tail = inputs[name].new_full(ids.shape, int(name == "attention_mask"))
+            inputs[name] = torch.cat([inputs[name], tail], dim=1)
     targets = [[frame(files) for files in clip] for clip in row["future"]]
     return inputs.to(device), [row["instruction"]] * len(targets), targets
 
