@@ -39,6 +39,13 @@ python -m pear.models.n0.sft --model "$BASE" --bundle "$N0_BUNDLE" \
 ```
 
 Stage 0 uses one process and distributes the 27B model across visible GPUs.
+On six or more GPUs, device 0 holds the sensory models and the other devices
+split the language and vision backbone. As in PEAR, AdamW updates FP32 master
+weights with FP32 moments streamed from pinned host memory. Allow at least
+205 GiB of host memory for the moments alone for the 27B run, plus allocator
+and data overhead. The model export is for inference and the next PEAR stage.
+It does not include optimizer state.
+
 Use a fresh output directory. Each JSONL line holds a complete PEAR
 `messages` transcript ending in an assistant demonstration, the task
 `instruction`, and `future`, one array of subsequent frames per observation

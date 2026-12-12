@@ -1,14 +1,15 @@
 """PEAR Stage 0. Each example is one episode prefix and its observed future clips."""
 
 import argparse
-from copy import deepcopy
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import torch
 from PIL import Image
 
 from .joint import attach, build, joint_forward
+from .stage0_optimizer import Stage0AdamW
 
 
 def example(row, processor, root, device):
@@ -61,6 +62,23 @@ def example(row, processor, root, device):
     return inputs.to(device), [row["instruction"]] * len(targets), targets
 
 
+def stage0_devices(layer_count, gpu_count):
+    """Reserve GPU 0 for the sensory models on hosts with six or more GPUs."""
+    if gpu_count < 6:
+        return "balanced", None
+    last = gpu_count - 1
+    layout = {
+        "model.visual": 1,
+        "model.language_model.embed_tokens": 1,
+        "model.language_model.norm": last,
+        "model.language_model.rotary_emb": 1,
+        "lm_head": last,
+    }
+    for i in range(layer_count):
+        layout[f"model.language_model.layers.{i}"] = 1 + i * last // layer_count
+    return layout, "cuda:0"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "bundle", "data", "output"):
@@ -75,11 +93,13 @@ def main():
         parser.error("Expected positive training parameters")
     if args.output.exists():
         parser.error("Choose a fresh checkpoint directory")
-    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+    from transformers import AutoConfig, AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(args.model)
+    config = AutoConfig.from_pretrained(args.model)
+    layout, expert_device = stage0_devices(config.text_config.num_hidden_layers, torch.cuda.device_count())
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
-        args.model, dtype=torch.bfloat16, device_map="balanced", use_kernels=False
+        args.model, dtype=torch.bfloat16, device_map=layout, use_kernels=False
     )
     if getattr(model.config, "pear_n0", None):
         parser.error("Stage 0 starts from the unmodified PEAR base")
@@ -89,9 +109,9 @@ def main():
     model.config.pear_n0 = dict(
         bundle=str(args.bundle.resolve()), tactile_sensors=args.tactile_sensors, rank=8, steps=args.flow_steps
     )
-    attach(model.model, build(model.config, str(device)), processor)
+    attach(model.model, build(model.config, expert_device or str(device)), processor)
     model.train()
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr, foreach=False)
+    optimizer = Stage0AdamW(model.parameters(), lr=args.lr)
     step = 0
     for _ in range(args.epochs):
         with args.data.open() as records:
