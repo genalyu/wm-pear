@@ -62,10 +62,16 @@ class NativeSensoryFlow:
             b, sensors, side, _, _ = data["current"].shape
             key = "rgb" if name == "video" else "tactile"
             frames = next_obs if isinstance(next_obs, (list, tuple)) else [next_obs]
-            pixels = torch.stack([frame[key].to(self.video_embed.weight.device) for frame in frames], dim=2)
-            pixels = pixels.flatten(0, 2).permute(0, 3, 1, 2).float() / 255
-            pixels = F.interpolate(pixels, size=(side * 32, side * 32), mode="bilinear", align_corners=False)
-            pixels = pixels.unflatten(0, (b * sensors, len(frames))).transpose(1, 2)
+            # PEAR's processor can resize the prefix independently of camera targets.
+            # Normalize each frame on its own grid before joining the time dimension.
+            resized = []
+            for frame in frames:
+                raw = frame[key]
+                if raw.shape[:2] != (b, sensors):
+                    raise ValueError(f"{key} batch or sensor count changed across a target clip")
+                image = raw.to(self.video_embed.weight.device).flatten(0, 1).permute(0, 3, 1, 2).float() / 255
+                resized.append(F.interpolate(image, size=(side * 32, side * 32), mode="bilinear", align_corners=False))
+            pixels = torch.stack(resized, dim=2)
             pixels = 2 * pixels - 1 if name == "video" else pixels - data["ref"][:, :, None].to(pixels)
             z = self.vae.encode(pixels.to(self.video_embed.weight)).latent_dist.mode()
             z = ((z.float() - self.latent_mean) / self.latent_std).to(z)
