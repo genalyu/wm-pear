@@ -9,6 +9,8 @@ from .pear_video import video_observation
 
 
 class ObservationState:
+    use_n0 = False
+
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.use_n0 = bool(getattr(vllm_config.model_config.hf_config, "pear_n0", None))
