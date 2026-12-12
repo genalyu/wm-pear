@@ -1,3 +1,66 @@
+# WM-PEAR · Qwen3.8-27B + N0
+
+This tree starts from PEAR `ed270e0`. The policy uses PEAR's original messages,
+assistant action JSON, parser, environment, reward and three RL recipes.
+The changes are the two N0 sensory experts, their model adapters and Stage 0.
+
+```text
+   Qwen tokens          Video tokens         Tactile tokens
+        ↕                    ↕                     ↕
+   ┌─────────────────────────────────────────────────────┐
+   │  Shared attention over Qwen + video + tactile       │
+   │  plus observed K/V history from this trajectory     │
+   └─────────────────────────────────────────────────────┘
+        ↓                    ↓                     ↓
+   PEAR action          Future RGB           Future tactile
+```
+
+[Shared attention](pear/models/n0/native_model.py) concatenates all three sets
+of Q, K and V along the sequence axis. Every query sees every current token
+and the same past keys and values. The split happens after attention.
+Each group retains its own token positions. The model never rewrites a prior
+answer with a later observation. Targets and denoised predictions never enter
+the policy. [The heads](pear/models/n0/joint.py) branch at the last shared
+block, with a separate CUDA stream for the two WM outputs. Only PEAR actions
+go to the simulator. The N0 bundle has both experts. RGB-only observations
+leave the tactile group empty.
+
+## Stage 0
+
+Use the [PEAR environment](docs/getting_started/installation.md) with
+`n0_twam` (MoT checkpoint loader, Wan VAE and FlowMatchScheduler), diffusers,
+sentencepiece and accelerate installed. Make the N0 bundle with transformer,
+vae, tokenizer and text_encoder accessible on every worker. Set `N0_BUNDLE`
+if its location differs from the one stored in the checkpoint.
+
+```bash
+python -m pear.models.n0.sft --model "$BASE" --bundle "$N0_BUNDLE" \
+  --data "$DEMOS" --output "$STAGE0" --lr "$LR" --flow-steps "$FLOW_STEPS"
+```
+
+Stage 0 uses one process and distributes the 27B model across visible GPUs.
+Use a fresh output directory. Each JSONL line holds a complete PEAR
+`messages` transcript ending in an assistant demonstration, the task
+`instruction`, and `future`, one array of subsequent frames per observation
+turn. Use image paths relative to the JSONL file. Each future frame maps
+`rgb` and, when present, `tactile` to ordered lists of image paths. Supply
+complete causal VAE groups. For tactile data pass `--tactile-sensors` with the
+sensor names in order and put these views last in each observation.
+The objective adds assistant-token cross entropy and sensory flow matching.
+The checkpoint contains the PEAR base and `model.n0.*` tensors.
+
+## PEAR RL and verification status
+
+Pass `MODEL="$STAGE0"` to the [original recipes](examples/models/qwen3_8_27b_pear/train/README.md).
+No custom RL schedule or action head is used. The actor and rollout adapters
+activate on a `pear_n0` checkpoint. Full multimodal prefill is supported by
+the adapter. A partial vLLM prefix without matching N0 history raises an
+error. Cached or chunked multi-turn rollout, the separate optimized deployment
+kernels and a full distributed 27B training run are not validated.
+The upstream documentation below describes PEAR itself.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pear_logo_dark.png">

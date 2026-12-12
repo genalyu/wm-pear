@@ -81,6 +81,10 @@ class Qwen3_5TrainingKernels(TrainingKernels):
         Fp32SwiGLUMLP.install(module)
         FusedHead.install(module)
         VisionTower.install(module)
+        if getattr(module.config, "pear_n0", None):
+            from pear.models.n0.joint import install_actor
+
+            install_actor(module)
 
     @classmethod
     def install_checkpointing(cls, module) -> None:

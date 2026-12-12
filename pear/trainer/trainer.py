@@ -12,9 +12,7 @@ from pear.envs.tool import EnvironmentTool
 from pear.trainer.replay_buffer import PearReplayBuffer
 from pear.utils.logging_utils import get_logger
 from verl.trainer.ppo.v1 import get_trainer_cls
-from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
-from verl.utils.debug import marked_timer
 from verl.utils import tensordict_utils as tu
 from verl.workers.rollout.llm_server import LLMServerManager
 
@@ -119,9 +117,11 @@ class SessionCapMixin:
         return True
 
 
-class PearSessionTrainerMixin(SessionCapMixin):
-    """Share PEAR's session caps and resumable prompt groups between trainer layouts."""
+class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+    """verl's separate-async trainer under session caps: the replay buffer refills the rollout by the room the caps
+    leave, and a resumed run finishes the prompt groups that were in flight at its checkpoint."""
 
+    # verl's in-flight statuses and the one of a restored group still waiting for room under the session cap
     INFLIGHT_PROMPT_STATUSES = (*PPOTrainerSeparateAsync.INFLIGHT_PROMPT_STATUSES, PearReplayBuffer.QUEUED_STATUS)
 
     def __init__(self, config: DictConfig) -> None:
@@ -136,6 +136,25 @@ class PearSessionTrainerMixin(SessionCapMixin):
         super().__init__(config)
         # restored in-flight prompt groups the refill sends first, under the session cap
         self._reissue_queue: list[RestoredGroup] = []
+
+    def _setup(self) -> None:
+        # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
+        if self._enable_hybrid_replicas:
+            super()._setup()
+            return
+
+        # without them the standalone servers start while the training engines initialize (on nodes of another role)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            self._standalone_server_manager_future = executor.submit(
+                LLMServerManager.create, config=self._standalone_config(), start_rank=0
+            )
+            super()._setup()
+
+    def _create_standalone_server_manager(self) -> LLMServerManager:
+        if self._enable_hybrid_replicas:
+            return super()._create_standalone_server_manager()
+
+        return self._standalone_server_manager_future.result()
 
     def _reissue_prompt_groups(self, inflight_uids: list[str], items: dict[str, dict], partition_id: str) -> int:
         """Run the sessions that checkpointed in-flight prompt groups had not stored, under the session cap when one is
@@ -292,41 +311,3 @@ class PearSessionTrainerMixin(SessionCapMixin):
             tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
             tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
             self.agent_loop_manager.generate_sequences(batch)
-
-
-class PearTrainer(PearSessionTrainerMixin, PPOTrainerSeparateAsync):
-    """Run PEAR with dedicated rollout machines."""
-
-    def _setup(self) -> None:
-        # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
-        if self._enable_hybrid_replicas:
-            super()._setup()
-            return
-
-        # without them the standalone servers start while the training engines initialize (on nodes of another role)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            self._standalone_server_manager_future = executor.submit(
-                LLMServerManager.create, config=self._standalone_config(), start_rank=0
-            )
-            super()._setup()
-
-    def _create_standalone_server_manager(self) -> LLMServerManager:
-        if self._enable_hybrid_replicas:
-            return super()._create_standalone_server_manager()
-
-        return self._standalone_server_manager_future.result()
-
-
-class PearAlternatingTrainer(PearSessionTrainerMixin, PPOTrainerColocateAsync):
-    """Generate on the actor pool, release rollout memory, then update the actor."""
-
-    def on_sample_end(self) -> None:
-        with marked_timer("switch_to_update", self.timing_raw):
-            super().on_sample_end()
-
-    def on_step_end(self) -> None:
-        super().on_step_end()
-        timings = self.timing_raw
-        rollout_to_update = timings.get("switch_to_update", 0.0)
-        timings["rollout"] = max(0.0, timings.get("gen", 0.0) - rollout_to_update)
-        timings["phase_switch"] = rollout_to_update + timings.get("update_weights", 0.0)

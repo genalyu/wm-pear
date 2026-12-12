@@ -40,11 +40,6 @@ class PearVLLMServer(LMCacheVLLMServer):
             kernels = RolloutKernels.export(self.config.kernels)
             kernels.configure_server(compilation_config, self.config.max_num_seqs, self.config.max_num_batched_tokens)
 
-    def _resolve_sleep_level(self) -> int:
-        if self.config.retain_weights_in_sleep:
-            return 1
-        return super()._resolve_sleep_level()
-
     def _get_worker_extension_cls(self) -> str:
         return self.WORKER_EXTENSION
 

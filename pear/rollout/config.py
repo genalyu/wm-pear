@@ -19,14 +19,13 @@ class PearRolloutConfig(RolloutConfig):
     # a model family's vLLM classes and patches for its replicas, by class path (pear/models/kernels.py); None:
     # vLLM's own
     kernels: str | None = None
-    retain_weights_in_sleep: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
 
         if self.kernels and self.name != self.VLLM_NAME:
             raise ValueError("rollout.kernels extends vLLM's replicas: it requires rollout.name=vllm.")
-        if self.kernels and self.free_cache_engine and not self.retain_weights_in_sleep:
+        if self.kernels and self.free_cache_engine:
             raise ValueError(
                 "rollout.kernels requires rollout.free_cache_engine=False: the rollout kernels' device state is built "
                 "with the model, and a level-2 sleep discards that memory without a backup."

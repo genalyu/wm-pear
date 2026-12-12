@@ -1,7 +1,5 @@
-import os
 import time
 from abc import ABC, abstractmethod
-from pathlib import Path
 from pprint import pprint
 
 import ray
@@ -10,7 +8,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from pear.agent_loop.manager import PearAgentLoopManager
 from pear.rollout.server import PearVLLMReplica
-from pear.trainer.trainer import PearAlternatingTrainer, PearTrainer
+from pear.trainer.trainer import PearTrainer
 from pear.utils.logging_utils import get_logger
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
@@ -26,17 +24,6 @@ class PearTaskRunner(ABC):
     fit."""
 
     def run(self, config: DictConfig) -> None:
-        key_file = os.environ.get("PEAR_WANDB_KEY_FILE")
-        if key_file and "WANDB_API_KEY" not in os.environ:
-            os.environ["WANDB_API_KEY"] = Path(key_file).read_text().strip()
-        proxy = os.environ.get("PEAR_WANDB_PROXY")
-        if proxy:
-            os.environ["HTTPS_PROXY"] = proxy
-            os.environ["https_proxy"] = proxy
-            local_addresses = "localhost,127.0.0.1,10.0.0.0/8"
-            for name in ("NO_PROXY", "no_proxy"):
-                existing = os.environ.get(name)
-                os.environ[name] = f"{existing},{local_addresses}" if existing else local_addresses
         configure_verl_logging()
         config.transfer_queue.enable = True
         pprint(OmegaConf.to_container(config, resolve=True))
@@ -66,15 +53,9 @@ class PearTaskRunner(ABC):
                     )
             finally:
                 try:
-                    callback = getattr(trainer, "checkpoint_callback", None)
-                    close_checkpoint = getattr(callback, "close", None)
-                    try:
-                        if close_checkpoint is not None:
-                            close_checkpoint()
-                    finally:
-                        tracking = getattr(trainer, "logger", None)
-                        if tracking is not None:
-                            tracking.finish(exit_code=0 if fit_succeeded else 1)
+                    tracking = getattr(trainer, "logger", None)
+                    if tracking is not None:
+                        tracking.finish(exit_code=0 if fit_succeeded else 1)
                 finally:
                     tq.close()
 
@@ -110,6 +91,4 @@ class TrainingRunner(PearTaskRunner):
     """The runner of a training run: PEAR's trainer."""
 
     def build_trainer(self, config: DictConfig) -> PPOTrainer:
-        if config.trainer.v1.trainer_mode == "colocate_async":
-            return PearAlternatingTrainer(config=config)
         return PearTrainer(config=config)

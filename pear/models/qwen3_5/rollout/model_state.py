@@ -4,10 +4,11 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
+from pear.models.n0.rollout import ObservationState
 from pear.models.qwen3_5.rollout.sampler import RolloutSampler
 
 
-class Qwen3_5RolloutModelState(MambaHybridModelState):
+class Qwen3_5RolloutModelState(ObservationState, MambaHybridModelState):
     """vLLM's V2 model state of a hybrid model, with a GPU backend's sampler in place of vLLM's and, with a drafter,
     its rejection sampler over it."""
 

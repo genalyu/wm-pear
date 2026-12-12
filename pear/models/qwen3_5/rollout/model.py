@@ -20,6 +20,7 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextDecoderLayer, Qwen3Ne
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, mrope_positions_factor
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
+    WeightsMapper,
     extract_layer_index,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -27,6 +28,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
+from pear.models.n0.rollout import JointRollout
 from pear.models.qwen3_5.rollout.attention import Qwen3_5RolloutAttention
 from pear.models.qwen3_5.rollout.mlp import Qwen3_5RolloutMLP
 from pear.models.qwen3_5.rollout.model_state import Qwen3_5RolloutModelState
@@ -170,11 +172,14 @@ class Qwen3_5RolloutForCausalLM(Qwen3_5ForCausalLM):
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
 
 
-class Qwen3_5RolloutForConditionalGeneration(Qwen3_5ForConditionalGeneration):
+class Qwen3_5RolloutForConditionalGeneration(JointRollout, Qwen3_5ForConditionalGeneration):
     """vLLM's Qwen3.5 vision-language model built from a GPU backend's causal LM, its unquantized linear layers on the
     GPU backend's linear method (registered out of tree for VllmGpuBackend.ARCHITECTURE), stepped with the GPU
     backend's model state."""
 
+    hf_to_vllm_mapper = Qwen3_5ForConditionalGeneration.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_prefix={"model.n0.": "n0."}
+    )
     VISION_NORM_EPS = 1e-6  # the vision tower's norm epsilon when the config names none (vLLM's default)
     causal_lm_cls: ClassVar[type[Qwen3_5RolloutForCausalLM]] = Qwen3_5RolloutForCausalLM
     vision_cls: ClassVar[type[Qwen3_VisionTransformer]] = Qwen3_VisionTransformer  # the GPU backend's vision tower
@@ -191,6 +196,10 @@ class Qwen3_5RolloutForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
         self._init_video_pruning(multimodal_config)
+        if getattr(config, "pear_n0", None):
+            from pear.models.n0.joint import build
+
+            self.n0 = build(config, "cuda")
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
         # the attributes of the EVS functions inherited from Qwen3-VL

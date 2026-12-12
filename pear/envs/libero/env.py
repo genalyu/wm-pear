@@ -103,17 +103,12 @@ class LiberoEnv(StatelessEnv):
         from this repository with the machine's variables, one BLAS thread and Mesa's software rendering
         (LIBERO_MESA_DIR)."""
         mesa_dir = os.environ["LIBERO_MESA_DIR"]
-        # The simulator is a separate Python environment with its own CPU torch.
-        # CUDA images may place their bundled Python's libtorch on this path.
-        library_dirs = [
-            path for path in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
-            if path and Path(path).parts[-2:] not in {("torch", "lib"), ("torch_tensorrt", "lib")}
-        ]
         variables = {
             **os.environ,
             **cls.SINGLE_THREAD_VARIABLES,
             # Mesa's EGL vendor and DRI drivers, its software device, llvmpipe with RENDER_THREAD_N threads, no CUDA
-            "LD_LIBRARY_PATH": os.pathsep.join([f"{mesa_dir}/lib", *library_dirs]),
+            "LD_LIBRARY_PATH": f"{mesa_dir}/lib"
+            + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""),
             "__EGL_VENDOR_LIBRARY_FILENAMES": f"{mesa_dir}/share/glvnd/egl_vendor.d/50_mesa.json",
             "LIBGL_DRIVERS_PATH": f"{mesa_dir}/lib/dri",
             "GALLIUM_DRIVER": "llvmpipe",
