@@ -22,9 +22,21 @@ def example(row, processor, root, device):
 
     def frame(files):
         return {
-            key: torch.from_numpy(np.stack([np.asarray(image(p)) for p in paths]))[None] for key, paths in files.items()
+            key: torch.from_numpy(np.stack([np.asarray(image(p)) for p in paths]))[None]
+            for key, paths in files.items()
+            if key != "tick"
         }
 
+    clips = None
+    if "window" in row:
+        from .window import Window
+        from pear.envs.libero.controller import MotionController
+
+        clock = Window(**row["window"])
+        clock.validate(row, MotionController.SCHEMA)
+        clips = [[frame(files) for files in clip] for clip in row["observed"]]
+    elif "observed" in row:
+        raise ValueError("Sensor clips require a window and decision_ticks")
     messages = deepcopy(row["messages"])
     if messages[0]["role"] != "system" or messages[-1]["role"] != "assistant":
         raise ValueError("Expected a complete PEAR transcript ending with the demonstration")
@@ -59,7 +71,10 @@ def example(row, processor, root, device):
             tail = inputs[name].new_full(ids.shape, int(name == "attention_mask"))
             inputs[name] = torch.cat([inputs[name], tail], dim=1)
     targets = [[frame(files) for files in clip] for clip in row["future"]]
-    return inputs.to(device), [row["instruction"]] * len(targets), targets
+    inputs = inputs.to(device)
+    if clips is not None:
+        inputs["sensor_clips"] = clips
+    return inputs, [row["instruction"]] * len(targets), targets
 
 
 def stage0_devices(layer_count, gpu_count):
@@ -79,11 +94,40 @@ def stage0_devices(layer_count, gpu_count):
     return layout, "cuda:0"
 
 
+def adapt_policy(language_model, rank):
+    """Only Qwen full-attention q/v projections, leaving its fused recurrent path intact."""
+    from .native_model import LowRankLinear
+
+    adapted = []
+    for layer in language_model.layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is None:
+            continue
+        for name in ("q_proj", "v_proj"):
+            setattr(attn, name, LowRankLinear(getattr(attn, name), rank))
+            adapted.append((attn, name))
+    if not adapted:
+        raise ValueError("No Qwen full-attention projections found")
+    return adapted
+
+
+@torch.no_grad()
+def merge_policy(adapted):
+    for attn, name in adapted:
+        projection = getattr(attn, name)
+        delta = projection.up.weight.float() @ projection.down.weight.float()
+        projection.base.weight.copy_(projection.base.weight.float() + delta)
+        setattr(attn, name, projection.base)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "bundle", "data", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--tactile-sensors", nargs="*", default=[])
+    parser.add_argument("--wm-init", type=Path, help="Sensory weights from the frozen-policy stage")
+    parser.add_argument("--policy-rank", type=int, default=0, help="Train and merge Qwen LoRA instead of full SFT")
+    parser.add_argument("--wm-only", action="store_true", help="Freeze PEAR and train sensory prediction only")
     parser.add_argument("--lr", type=float, required=True)
     parser.add_argument("--flow-weight", type=float, default=1.0)
     parser.add_argument("--flow-steps", type=int, required=True)
@@ -91,6 +135,8 @@ def main():
     args = parser.parse_args()
     if args.epochs < 1 or args.flow_steps < 1 or args.lr <= 0 or args.flow_weight <= 0:
         parser.error("Expected positive training parameters")
+    if args.policy_rank < 0 or (args.wm_only and args.policy_rank):
+        parser.error("Choose either frozen PEAR or joint policy adaptation")
     if args.output.exists():
         parser.error("Choose a fresh checkpoint directory")
     from transformers import AutoConfig, AutoProcessor, Qwen3_5ForConditionalGeneration
@@ -109,8 +155,20 @@ def main():
     model.config.pear_n0 = dict(
         bundle=str(args.bundle.resolve()), tactile_sensors=args.tactile_sensors, rank=8, steps=args.flow_steps
     )
+    if args.wm_only or args.policy_rank:
+        model.requires_grad_(False)
+    adapted = adapt_policy(model.model.language_model, args.policy_rank) if args.policy_rank else []
     attach(model.model, build(model.config, expert_device or str(device)), processor)
+    if args.wm_init:
+        state = torch.load(args.wm_init, map_location="cpu", weights_only=True, mmap=True)
+        model.model.n0.load_state_dict(state, strict=True)
+        del state
+    else:
+        torch.nn.init.zeros_(model.model.n0.write.weight)
     model.train()
+    if args.wm_only:
+        model.eval()
+        model.model.n0.train()
     optimizer = Stage0AdamW(model.parameters(), lr=args.lr)
     step = 0
     for _ in range(args.epochs):
@@ -123,7 +181,7 @@ def main():
                 out = joint_forward(model, dict(inputs, use_cache=False), tasks, targets=targets)
                 ce = out.policy.loss
                 flow = torch.stack(out.forecasts).mean().to(ce.device)
-                loss = ce + args.flow_weight * flow
+                loss = args.flow_weight * flow if args.wm_only else ce + args.flow_weight * flow
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Nonfinite joint loss")
                 loss.backward()
@@ -133,6 +191,11 @@ def main():
                 del out, loss, flow, ce
     if not step:
         raise ValueError("Empty SFT dataset")
+    if args.wm_only:
+        args.output.mkdir(parents=True)
+        torch.save(model.model.n0.state_dict(), args.output / "experts.pt")
+        return
+    merge_policy(adapted)
     model.save_pretrained(args.output)
     processor.save_pretrained(args.output)
 

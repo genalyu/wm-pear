@@ -202,7 +202,7 @@ class NativeSensoryFlow:
         cold = context.get("cold_seed", False)
         now = {}
         for name, data in prepared.items():
-            groups = self.cfg.frame_chunk_size if name == "video" else context["observed_latent_groups"]
+            groups = self.cfg.frame_chunk_size + int(cold and name == "video")
             x = data["current"]
             now[name] = torch.randn(
                 (x.shape[0], groups, *x.shape[1:]), device=device, dtype=x.dtype, generator=generator

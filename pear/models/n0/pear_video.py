@@ -130,15 +130,15 @@ class N0Experts(torch.nn.Module):
             stride = int(self.world.vae.config.scale_factor_temporal)
             if not observed or len(observed) % stride:
                 raise ValueError("Expected complete causal VAE groups after the decision frame")
-            frames = [prepared["video"]["seed_frame"], *observed[: self.world.cfg.frame_chunk_size * stride]]
+            if len(observed) > self.world.cfg.frame_chunk_size * stride:
+                raise ValueError("Forecast exceeds the configured N0 horizon")
+            frames = [prepared["video"]["seed_frame"], *observed]
             clean = self.world.target_patches(frames, prepared)
         else:
             clean = self.world.target_patches(observed, prepared)
         cold = bool(prepared["video"].get("cold_seed"))
         if cold:
-            clean["video"] = torch.cat((prepared["video"]["current"].unsqueeze(1), clean["video"][:, :1]), dim=1)
-        if "tactile" in clean:
-            clean["tactile"] = clean["tactile"][:, : prepared["video"]["observed_latent_groups"]]
+            clean["video"] = torch.cat((prepared["video"]["current"].unsqueeze(1), clean["video"]), dim=1)
         batch = clean["video"].shape[0]
         device = clean["video"].device
         times = schedule.timesteps[torch.randint(len(schedule.timesteps), (batch,))].to(device)

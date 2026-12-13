@@ -2,7 +2,7 @@
 
 This tree starts from PEAR `ed270e0`. The policy uses PEAR's original messages,
 assistant action JSON, parser, environment, reward and three RL recipes.
-The changes are the two N0 sensory experts, their model adapters and Stage 0.
+The optional timed LIBERO path uses sequences of PEAR actions with dense recorded observations.
 
 ```text
    Qwen tokens          Video tokens         Tactile tokens
@@ -61,6 +61,48 @@ generation prompt before encoding the final answer separately. Only the last
 assistant completion contributes to action cross entropy. All observation
 turns contribute to sensory flow matching. Future clips never enter the prompt.
 The checkpoint contains the PEAR base and `model.n0.*` tensors.
+
+## Timed LIBERO rollout and training
+
+Start from the trained [PEAR policy](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR).
+The upstream single-action evaluator remains independent. The timed path uses
+[Window](pear/models/n0/window.py) and [execute_window](pear/envs/libero/window.py)
+on a live LIBERO scene. At 20 Hz, four relative PEAR actions of four ticks
+each cover 0.8 s. Execute two, sampling calibrated views every two ticks.
+The action array contains four complete PEAR objects under the key `actions`.
+Each target is relative to the measured pose at the start of its segment.
+Stop at terminal reward or the native episode budget.
+
+Use the timed system prompt in `pear.envs.libero.window`. For each new decision,
+append the measured state and only the latest camera pair to Qwen's conversation.
+Pass the initial sensor frame and successive lists of four real frames as
+`sensor_clips` to [generate_window](pear/models/n0/joint.py). Each frame contains
+an RGB tensor [batch, views, height, width, channels] and optional tactile tensors.
+The function regenerates the full shared prefix and uses the generation cache
+within the reply. Pass the decoded reply to `execute_window`. Its capture callback
+receives (absolute tick, scene, observation). Append the returned samples only
+after execution. Prompt history must preserve the generated reply and record
+which prefix actually ran. No predicted frames are reused as observations.
+
+For timed SFT add `window` (an empty object selects defaults), `decision_ticks`,
+and `observed` to the JSONL row. Each observed or future frame has a `tick`
+and image paths. Example decision ticks [0, 8] use observed clips [0] and
+[2, 4, 6, 8]. Supervision spans [2, 4, ..., 16] and [10, 12, ..., 24].
+Only include complete targets aligned to the corresponding demonstrated sequence.
+The two latent groups represent eight future frames even at the initial decision.
+The frozen stage saves only the expert state. Joint SFT merges policy adapters
+into Qwen on export.
+
+```bash
+python -m pear.models.n0.sft --model "$BASE" --bundle "$N0_BUNDLE" \
+  --data "$DEMOS" --wm-only --output "$WM" --lr 1e-5 --flow-steps 2
+python -m pear.models.n0.sft --model "$BASE" --bundle "$N0_BUNDLE" \
+  --data "$DEMOS" --wm-init "$WM/experts.pt" --policy-rank 32 \
+  --output "$STAGE0" --lr 1e-5 --flow-steps 2
+```
+
+The timed interface is for local Transformers inference and supervised training.
+The distributed PEAR recipes below still use the original single-action protocol.
 
 ## PEAR RL and verification status
 
