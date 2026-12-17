@@ -43,6 +43,31 @@ def objective(new, old, advantage, epsilon):
     return -torch.minimum(ratio * advantage, clipped * advantage).mean()
 
 
+@torch.no_grad()
+def rescore(model, processor, record):
+    """Score the unchanged behavior checkpoint using the same segment kernels as training.
+
+    Decode may use a recurrent single-token kernel and different BF16 reductions.
+    Preserve rollout probabilities separately so that drift remains measurable.
+    """
+    d = record.episode
+    family = "robodojo" if d["suite"] == "robodojo" else "libero"
+    policy = EpisodePolicy(model, processor, family, d["instruction"])
+    reference = []
+    drift = []
+    for action, rollout in zip(d["actions"], d["old_logp"]):
+        obs, state = record.observation(policy.session.clock, policy.session.tick)
+        lp, _ = policy.replay(obs, state, action, temperature=d["temperature"])
+        lp = lp.cpu()
+        original = torch.tensor(rollout)
+        if lp.shape != original.shape or not torch.isfinite(lp - original).all():
+            raise ValueError("Token count or likelihood mismatch")
+        reference.append(lp)
+        drift.append((lp - original).abs())
+    del policy
+    return reference, torch.cat(drift)
+
+
 def update(model, processor, optimizer, groups, policy_id, epsilon=.2):
     """One on-policy step. Discard sampled groups after changing the policy."""
     if not 0 < epsilon < 1 or model.training:
@@ -61,16 +86,21 @@ def update(model, processor, optimizer, groups, policy_id, epsilon=.2):
     if not valid:
         return dict(updated=False, effective_groups=0, trajectories=len(seen))
     total = 0.
+    decode_errors, replay_errors = [], []
     for group, adv in valid:
         for record, advantage in zip(group, adv.tolist()):
             d = record.episode
             family = "robodojo" if d["suite"] == "robodojo" else "libero"
+            reference, differences = rescore(model, processor, record)
+            decode_errors.append(differences)
             policy = EpisodePolicy(model, processor, family, d["instruction"])
             weight = 1. / (len(valid) * len(group) * len(d["actions"]))
-            for action, old in zip(d["actions"], d["old_logp"]):
+            for action, old in zip(d["actions"], reference):
                 obs, state = record.observation(policy.session.clock, policy.session.tick)
                 new, _ = policy.replay(obs, state, action, temperature=d["temperature"])
-                loss = weight * objective(new, new.new_tensor(old), advantage, epsilon)
+                old = old.to(new)
+                replay_errors.append((new.detach() - old).abs().cpu())
+                loss = weight * objective(new, old, advantage, epsilon)
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Invalid importance ratio")
                 total += loss.item()
@@ -81,5 +111,8 @@ def update(model, processor, optimizer, groups, policy_id, epsilon=.2):
     grad = torch.nn.utils.clip_grad_norm_(list(adapters(model).values()), 1., error_if_nonfinite=True)
     if not grad.item():
         raise ValueError("No policy gradient in mixed groups")
+    replay_errors, decode_errors = torch.cat(replay_errors), torch.cat(decode_errors)
     optimizer.step()
-    return dict(updated=True, effective_groups=len(valid), trajectories=len(seen), loss=total, grad=grad.item())
+    return dict(updated=True, effective_groups=len(valid), trajectories=len(seen), loss=total, grad=grad.item(),
+                decode_max_error=decode_errors.max().item(), decode_mae=decode_errors.mean().item(),
+                replay_max_error=replay_errors.max().item(), replay_mae=replay_errors.mean().item())

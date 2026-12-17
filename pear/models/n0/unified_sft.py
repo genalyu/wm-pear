@@ -40,6 +40,20 @@ def load_policy(model_path, video_path, *, rank=8, init=None):
         model_path, dtype=torch.bfloat16, device_map=layout, use_kernels=False, attn_implementation="sdpa"
     )
     model.requires_grad_(False)
+    # The released visual patch embed uses non-overlapping, unpadded Conv3d patches.
+    # On this runtime the native convolution may allocate a large workspace.
+    patch = model.model.visual.patch_embed.proj
+    if (isinstance(patch, torch.nn.Conv3d) and patch.groups == 1 and patch.padding == (0, 0, 0)
+            and patch.stride == patch.kernel_size and patch.dilation == (1, 1, 1)):
+        def embed(x):
+            if x.shape[1:] != patch.weight.shape[1:]:
+                raise ValueError("Expected non-overlapping Qwen3.5 patches")
+            return torch.nn.functional.linear(x.flatten(1), patch.weight.flatten(1), patch.bias)[:, :, None, None, None]
+
+        if hasattr(patch, "_old_forward"):
+            patch._old_forward = embed
+        else:
+            patch.forward = embed
     adapt_policy(model.model.language_model, rank)
     model.model.n0 = N0Experts(video_path, config.text_config.hidden_size, "cuda:0",
                                n0_lora_rank=rank, video_only=True)
@@ -147,6 +161,7 @@ def main():
     print(json.dumps({"tasks": len(tasks), "episodes": sum(map(len, tasks.values()))}), flush=True)
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
+    torch.backends.cudnn.enabled = False
     model, processor = load_policy(args.model, args.video)
     params = list(adapters(model).values())
     opt = torch.optim.AdamW(params, lr=args.lr, foreach=False)
@@ -159,6 +174,7 @@ def main():
             step += 1
             start = time.monotonic()
             record = Recorded.load(path)
+            print("begin", step, path, len(record.episode["actions"]), flush=True)
             opt.zero_grad(set_to_none=True)
             stats = train_episode(model, processor, record, flow_weight=args.flow_weight,
                                   limit=5 if args.smoke else None)
@@ -166,7 +182,10 @@ def main():
             if grad.item() <= 0:
                 raise ValueError("No gradient")
             opt.step()
-            print(json.dumps(dict(epoch=epoch, step=step, task=record.episode["task"],
+            if step % 16 == 0:
+                save(model, args.out / "partial.pt", stage="partial", steps=step, seed=args.seed)
+            print(json.dumps(dict(peak_mib=[torch.cuda.max_memory_allocated(i) // 2**20
+                                            for i in range(torch.cuda.device_count())], epoch=epoch, step=step, task=record.episode["task"],
                                   suite=record.episode["suite"], seconds=time.monotonic() - start,
                                   grad=grad.item(), **stats)), flush=True)
         name = "smoke" if args.smoke else f"sft-{epoch+1}"
