@@ -48,7 +48,8 @@ class NativeWorld(NativeSensoryFlow, nn.Module):
             raise ValueError("n0_bundle must contain transformer/config.json and vae/config.json")
         dtype = getattr(torch, cfg.production_dtype)
         n0 = load_mot_checkpoint(str(path), torch_dtype=dtype, torch_device="cpu")
-        self.experts = nn.ModuleDict({k: n0.mot.experts[k] for k in ("video", "tactile")})
+        names = ("video",) if getattr(cfg, "video_only", False) else ("video", "tactile")
+        self.experts = nn.ModuleDict({k: n0.mot.experts[k] for k in names})
         self.attn = n0.mot.shared_attn
         # Every selected token is a valid observation. SDPA keeps samples separate
         # along the batch dimension and can use its unmasked CUDA kernel directly.
@@ -60,10 +61,11 @@ class NativeWorld(NativeSensoryFlow, nn.Module):
         # weights to the published policy/checkpoint schema.
         self.time.text_embedder.requires_grad_(False)
         self.video_embed = n0.patch_embedding_mlp
-        self.tactile_embed = n0.tactile_patch_embed
-        self.tactile_sensor = n0.sensor_id_embed
-        self.tactile_norm = n0.tactile_norm
-        self.tactile_out = n0.tactile_proj_out
+        if "tactile" in self.experts:
+            self.tactile_embed = n0.tactile_patch_embed
+            self.tactile_sensor = n0.sensor_id_embed
+            self.tactile_norm = n0.tactile_norm
+            self.tactile_out = n0.tactile_proj_out
         self.video_out = n0.proj_out
         self.norm_out = n0.norm_out
         self.scale_shift = n0.scale_shift_table
@@ -102,7 +104,7 @@ class NativeWorld(NativeSensoryFlow, nn.Module):
     def prepare(self, frames, *, latent_start=0, encoder_cache=None, new_frames=True):
         result = {}
         for name, key, side in (("video", "rgb", 8), ("tactile", "tactile", 4)):
-            if key not in frames[-1]:
+            if name not in self.experts or key not in frames[-1]:
                 continue
             b, sensors = frames[-1][key].shape[:2]
             if not sensors:

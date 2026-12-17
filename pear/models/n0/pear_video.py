@@ -44,16 +44,20 @@ class SensoryConfig:
     production_dtype: str = "bfloat16"
     n0_lora_rank: int = 8
     frame_chunk_size: int = 2
+    video_only: bool = False
 
 
 class N0Experts(torch.nn.Module):
     """Native N0 sensory experts and the projections for Qwen sequence exchange."""
 
-    def __init__(self, n0_bundle, hidden_size, device, *, tactile_sensors=(), n0_lora_rank=8):
+    def __init__(self, n0_bundle, hidden_size, device, *, tactile_sensors=(), n0_lora_rank=8, video_only=False):
         super().__init__()
         from .native_model import NativeWorld
 
-        cfg = SensoryConfig(str(n0_bundle), device, tuple(tactile_sensors), n0_lora_rank=n0_lora_rank)
+        if video_only and tactile_sensors:
+            raise ValueError("Video-only policy cannot accept tactile inputs")
+        cfg = SensoryConfig(str(n0_bundle), device, tuple(tactile_sensors),
+                            n0_lora_rank=n0_lora_rank, video_only=video_only)
         previous_dtype = torch.get_default_dtype()
         try:
             torch.set_default_dtype(torch.float32)

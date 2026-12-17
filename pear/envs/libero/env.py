@@ -38,7 +38,8 @@ class LiberoEnv(StatelessEnv):
     # the side an instruction names -> the side the rotated frames show it on
     MIRRORED_SIDE_BY_SIDE = {"left": "right", "right": "left"}
     # the native actions an episode of each suite may take
-    MAX_STEP_N_BY_SUITE = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520}
+    MAX_STEP_N_BY_SUITE = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520,
+                           "libero_90": 520}  # Same evaluation cap as LIBERO-10 for both policies.
     SEED = 7  # the LIBERO evaluation's seed
     TRIALS_PER_TASK = 50  # LIBERO's initial states per task
     STABILIZATION_STEP_N = 10  # no-op steps after the reset while the objects settle (the LIBERO evaluation's wait)
