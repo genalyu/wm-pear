@@ -8,6 +8,7 @@ import time
 
 import torch
 
+from .resume_eval import previous
 from .replicas import digest, samplers, run_group
 from .stream_grpo import update
 from .unified_sft import REQUIRED, SUITES, adapters, load_policy, save
@@ -90,6 +91,7 @@ def main():
     p.add_argument("--validation-cases", type=int, nargs="+", help="Indices in the validation roster")
     p.add_argument("--replicas", type=int, default=1, help="Concurrent sampling copies for a single GRPO group")
     p.add_argument("--resume", type=Path, help="Continue GRPO with its optimizer and immutable task order")
+    p.add_argument("--prior", type=Path, nargs="+", default=[], help="Read-only previous evaluation results.jsonl")
     args = p.parse_args()
     training = args.split == "train"
     if not 0 <= args.shard < args.shards or training and args.shards != 1:
@@ -108,6 +110,12 @@ def main():
         queue = [queue[i] for i in ids]
     if training:
         random.Random(args.seed).shuffle(queue)
+    if training and args.prior:
+        p.error("GRPO must use --resume with optimizer state")
+    done = {}
+    if args.prior:
+        seeds = [args.seed + i * args.group_size for i in range(len(queue))]
+        done = previous(args.prior, queue, digest(args.checkpoint), seeds)
     queue = queue[args.shard::args.shards]
     if not queue:
         p.error("Empty work shard")
@@ -118,10 +126,10 @@ def main():
         args.checkpoint = args.resume
     args.out.mkdir(parents=True, exist_ok=False)
     with samplers(args) as (main_sampler, pools):
-        run(args, meta, queue, main_sampler, pools)
+        run(args, meta, queue, main_sampler, pools, done)
 
 
-def run(args, meta, queue, main_sampler, pools):
+def run(args, meta, queue, main_sampler, pools, done):
     training = args.split == "train"
     checkpoint = args.checkpoint
     version = start_version = main_sampler.version
@@ -140,11 +148,16 @@ def run(args, meta, queue, main_sampler, pools):
         prior_updates = meta["prior_updates"]
     with (args.out / "results.jsonl").open("x") as log:
         for index, case in enumerate(queue[offset:], offset):
+            global_index = args.shard + index * args.shards
+            if global_index in done:
+                if done[global_index]["version"] != version:
+                    raise RuntimeError("Evaluation policy changed after reading previous logs")
+                print(json.dumps(done[global_index]), file=log, flush=True)
+                continue
             start = time.monotonic()
             command = sim_command(case, args.libero, args.dojo)
             requests, results = [], []
             for member in range(args.group_size if training else 1):
-                global_index = args.shard + index * args.shards
                 seed = args.seed + global_index * args.group_size + member
                 folder = args.out / f"case-{global_index}-{member}"
                 print("start", global_index, member, case, flush=True)

@@ -11,6 +11,7 @@ from PIL import Image
 from pear.agent_loop.protocol import JsonBlockProtocol
 from pear.envs.robodojo.controller import MotionController
 from .stream_run import cases
+from .resume_eval import previous
 
 
 def generate_inputs(tokenizer, directory, messages, feedback, seed):
@@ -125,10 +126,13 @@ def main():
     parser.add_argument("--split", choices=("test", "validation"), default="test")
     parser.add_argument("--shard", type=int, required=True)
     parser.add_argument("--shards", type=int, required=True)
+    parser.add_argument("--prior", type=Path, nargs="+", default=[], help="Read-only previous results.jsonl files")
     args = parser.parse_args()
     if not 0 <= args.shard < args.shards:
         parser.error("Invalid shard")
     specs = [c for c in cases(args.split, json.loads(args.layouts.read_text()), 1217) if c["suite"] == "robodojo"]
+    seeds = [1217 + i * 10000 for i in range(len(specs))]
+    done = previous(args.prior, specs, "pure-pear", seeds)
     args.out.mkdir(parents=True, exist_ok=False)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     llm = LLM(model=str(args.model.resolve()), attention_backend="TRITON_ATTN",
@@ -138,9 +142,12 @@ def main():
               enforce_eager=True, skip_mm_profiling=True, generation_config="vllm")
     with (args.out / "results.jsonl").open("x") as results:
         for i in range(args.shard, len(specs), args.shards):
+            if i in done:
+                print(json.dumps(done[i]), file=results, flush=True)
+                continue
             start = time.monotonic()
             case = specs[i]
-            result = trial(llm, tokenizer, args.out / f"episode-{i}", args.dojo, case, 1217 + i * 10000)
+            result = trial(llm, tokenizer, args.out / f"episode-{i}", args.dojo, case, seeds[i])
             for frame in (args.out / f"episode-{i}").glob("*.png"):
                 frame.unlink()
             row = dict(case=case, results=[result], version="pure-pear", elapsed=time.monotonic() - start)
