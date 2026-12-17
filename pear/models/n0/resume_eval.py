@@ -24,7 +24,8 @@ def previous(paths, roster, version, seeds):
                 if index is None or index in done or item["version"] != version or len(item["results"]) != 1:
                     raise ValueError(f"Unexpected case, duplicate, or changed policy in {path}")
                 result = item["results"][0]
-                if (result["seed" if pure else "sample_seed"] != seeds[index]
+                if ((not pure and result.get("temperature", 0.) != 0.)
+                        or result["seed" if pure else "sample_seed"] != seeds[index]
                         or type(result["success"]) is not bool or type(result["steps"]) is not int
                         or result["steps"] < int(not pure) or item["elapsed"] <= 0):
                     raise ValueError(f"Invalid evaluation result in {path}")

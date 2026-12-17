@@ -77,6 +77,15 @@ def resume_meta(args, queue):
     return meta
 
 
+def motion_summary(actions):
+    if not actions:
+        raise ValueError("Missing action sequence")
+    moving = sum(any(abs(values[k]) >= .2 for part, values in a.items() if part.endswith("arm")
+                     for k in ("x", "y", "z")) for a in actions)
+    return dict(segments=len(actions), moving=moving,
+                unique=len({json.dumps(a, sort_keys=True, allow_nan=False) for a in actions}))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "video", "checkpoint", "layouts", "libero", "dojo", "out"):
@@ -85,6 +94,8 @@ def main():
     p.add_argument("--seed", type=int, default=1217)
     p.add_argument("--group-size", type=int, default=4)
     p.add_argument("--temperature", type=float, default=.8)
+    p.add_argument("--sample-validation", action="store_true",
+                   help="Diagnose the GRPO behavior distribution on frozen validation cases")
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--shards", type=int, default=1)
@@ -94,6 +105,8 @@ def main():
     p.add_argument("--prior", type=Path, nargs="+", default=[], help="Read-only previous evaluation results.jsonl")
     args = p.parse_args()
     training = args.split == "train"
+    if args.sample_validation and (args.split != "validation" or args.prior):
+        p.error("Stochastic validation requires new, non-test episodes")
     if not 0 <= args.shard < args.shards or training and args.shards != 1:
         p.error("Only immutable evaluation checkpoints can be split across independent jobs")
     if args.group_size < 2 or args.temperature <= 0 or args.lr <= 0:
@@ -162,11 +175,12 @@ def run(args, meta, queue, main_sampler, pools, done):
                 folder = args.out / f"case-{global_index}-{member}"
                 print("start", global_index, member, case, flush=True)
                 requests.append(dict(directory=folder, command=command, case=case, policy_id=version, seed=seed,
-                                     temperature=args.temperature if training else 0.))
+                                     temperature=args.temperature if training or args.sample_validation else 0.))
             group = run_group(main_sampler, pools, checkpoint, requests)
             for record in group:
                 d = record.episode
-                results.append(dict(sample_seed=d["seed"], success=d["success"], steps=len(d["steps"])))
+                results.append(dict(sample_seed=d["seed"], success=d["success"], steps=len(d["steps"]),
+                                    temperature=d["temperature"], **motion_summary(d["actions"])))
             before = version
             stats = {}
             if training:
