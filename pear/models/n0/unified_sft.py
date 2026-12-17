@@ -37,7 +37,7 @@ def load_policy(model_path, video_path, *, rank=8, init=None):
     for i in range(n):
         layout[f"model.language_model.layers.{i}"] = 1 + i * last // n
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
-        model_path, dtype=torch.bfloat16, device_map=layout, use_kernels=False
+        model_path, dtype=torch.bfloat16, device_map=layout, use_kernels=False, attn_implementation="sdpa"
     )
     model.requires_grad_(False)
     adapt_policy(model.model.language_model, rank)
@@ -87,12 +87,15 @@ def dataset(root, *, smoke=False):
         row = Recorded.load(path).episode
         key = row["suite"], row["task"]
         identity = key + (row["source"],)
-        if key not in REQUIRED or identity in seen or row["success"] is not True:
+        if key not in REQUIRED or identity in seen:
             raise ValueError(f"Bad or duplicate training record: {identity}")
         if key[0] == "robodojo":
-            if row.get("split") != "train":
+            expected = f"data/RoboDojo/{key[1]}/arx_x5/data/"
+            if (row.get("split") != "train" or row.get("provenance") != "RoboDojo-Benchmark/RoboDojo"
+                    or not row["source"].startswith(expected) or len(row.get("source_sha256", "")) != 64
+                    or row["success"] is False):
                 raise ValueError("RoboDojo requires training layouts")
-        elif int(row["source"].split("_")[-1]) in (0, 11, 33, 40):
+        elif row["success"] is not True or int(row["source"].split("_")[-1]) in (0, 11, 33, 40):
             raise ValueError("Held out LIBERO trajectory")
         tasks.setdefault(key, []).append(path)
         seen.add(identity)
