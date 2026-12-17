@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from pear.models.n0.episode_policy import EpisodePolicy, detach_history
 from pear.models.n0.streaming import Cadence, Event, Session, action_attention
 
 
@@ -80,6 +81,80 @@ class StreamTest(unittest.TestCase):
         events[1].frames[-1]["tick"] += 1
         with self.assertRaises(ValueError):
             self.run_layers(Session(self.expert), self.x[:, :16], events)
+
+
+class Tokenizer:
+    def encode(self, text, **kwargs):
+        return [ord(c) for c in text]
+
+    def decode(self, ids):
+        return "".join(map(chr, ids))
+
+
+class Processor:
+    tokenizer = Tokenizer()
+
+    def apply_chat_template(self, messages, **kwargs):
+        return "sys<|im_start|>user\nimages<think>\n"
+
+    def __call__(self, text, images, **kwargs):
+        return dict(input_ids=torch.tensor([self.tokenizer.encode(text[0])]),
+                    image_grid_thw=torch.ones(len(images), 3, dtype=torch.long))
+
+
+class TestPolicy(unittest.TestCase):
+    def test_segment_log_probs(self):
+        torch.manual_seed(100)
+        world = ToyWorld()
+        forecasts = []
+
+        def sample_flow(data, tasks, steps, return_clip):
+            forecasts.append(data)
+            return {"rgb": torch.zeros(1, 2, 8, 4, 4, 3)}
+
+        world.sample_flow = sample_flow
+        expert = SimpleNamespace(world=world, read=nn.Linear(4, 4), write=nn.Linear(4, 4))
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embedding = nn.Embedding(128, 4)
+                self.output = nn.Linear(4, 128)
+                self.stack = nn.ModuleList([nn.Linear(4, 4) for _ in range(2)])
+                self.model = SimpleNamespace(n0=expert, language_model=SimpleNamespace(layers=self.stack),
+                                             get_rope_index=self.positions)
+
+            def get_input_embeddings(self):
+                return self.embedding
+
+            def positions(self, input_ids, image_grid_thw):
+                return torch.arange(input_ids.size(1)).view(1, 1, -1).expand(3, 1, -1), None
+
+            def forward(self, input_ids, position_ids, past_key_values, use_cache, logits_to_keep, **kwargs):
+                past = past_key_values or SimpleNamespace(length=0)
+                assert past.length == int(position_ids.min())
+                past.length += input_ids.size(1)
+                h = self.embedding(input_ids)
+                for layer in self.stack:
+                    h = layer(h)
+                keep = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+                return SimpleNamespace(logits=self.output(h[:, keep]), past_key_values=past)
+
+        model = Model().eval()
+        live, teacher = [EpisodePolicy(model, Processor(), "libero", "task") for _ in range(2)]
+        clock = live.session.clock
+        state = {part: dict.fromkeys(keys, 0.) for part, keys in live.transcript.codec.schema.items()}
+        for tick in range(0, 20, 4):
+            frames = [{"tick": t, "rgb": torch.ones(1, 2, 4, 4, 3) * t} for t in clock.observed(tick)]
+            inp = state if clock.qwen(tick) else None
+            act, likelihood, forecast = live.act(frames, inp, temperature=.7)
+            expected, _ = teacher.replay(frames, inp, act, temperature=.7)
+            torch.testing.assert_close(likelihood, expected)
+            self.assertEqual(forecast is not None, clock.forecast(tick))
+            self.assertEqual(live.position, teacher.position)
+            expected.mean().backward()
+            detach_history(teacher.session)
+        self.assertEqual(len(forecasts), 3)
 
 
 if __name__ == "__main__":
