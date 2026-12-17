@@ -1,0 +1,175 @@
+"""SFT on verified demonstration episodes. Updates occur only between episodes."""
+
+import argparse
+import json
+from pathlib import Path
+import random
+import time
+
+import torch
+
+from .episode_policy import Recorded, EpisodePolicy, detach_history
+from .pear_video import N0Experts
+from .sft import adapt_policy
+
+
+SUITES = {"libero_goal": 10, "libero_object": 10, "libero_spatial": 10, "libero_10": 10, "libero_90": 90}
+MEMORY = ("press_by_number", "cover_blocks")
+REQUIRED = {(s, i) for s, n in SUITES.items() for i in range(n)} | {("robodojo", task) for task in MEMORY}
+BASE = "mit-han-lab/Qwen3.8-27B-PEAR"
+
+
+def load_policy(model_path, video_path, *, rank=8, init=None):
+    from transformers import AutoConfig, AutoProcessor, Qwen3_5ForConditionalGeneration
+
+    config = AutoConfig.from_pretrained(model_path)
+    if getattr(config, "pear_n0", None):
+        raise ValueError("Expected the original PEAR checkpoint")
+    count = torch.cuda.device_count()
+    if count < 2:
+        raise RuntimeError("Reserve one GPU for N0 and one or more for Qwen")
+    last = count - 1
+    n = config.text_config.num_hidden_layers
+    layout = {
+        "model.visual": 1, "model.language_model.embed_tokens": 1, "model.language_model.norm": last,
+        "model.language_model.rotary_emb": 1, "lm_head": last,
+    }
+    for i in range(n):
+        layout[f"model.language_model.layers.{i}"] = 1 + i * last // n
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(
+        model_path, dtype=torch.bfloat16, device_map=layout, use_kernels=False
+    )
+    model.requires_grad_(False)
+    adapt_policy(model.model.language_model, rank)
+    model.model.n0 = N0Experts(video_path, config.text_config.hidden_size, "cuda:0",
+                               n0_lora_rank=rank, video_only=True)
+    torch.nn.init.zeros_(model.model.n0.write.weight)
+    if init:
+        restore(model, init)
+    if not all(p.is_cuda for p in model.parameters()):
+        raise RuntimeError("Unexpected CPU parameter")
+    # Disable dropout while keeping gradients on the adapters. Do not checkpoint mutable caches.
+    return model.eval(), AutoProcessor.from_pretrained(model_path)
+
+
+def adapters(model):
+    return {k: p for k, p in model.named_parameters() if p.requires_grad}
+
+
+def save(model, path, **meta):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    params = {k: v.detach().cpu() for k, v in adapters(model).items()}
+    if not params or any("tactile" in k for k in params):
+        raise ValueError("Invalid trainable set")
+    tmp = path.with_suffix(".partial")
+    torch.save(dict(base=BASE, video_only=True, meta=meta, params=params), tmp)
+    tmp.replace(path)
+
+
+@torch.no_grad()
+def restore(model, path):
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    params = adapters(model)
+    if ckpt["base"] != BASE or not ckpt["video_only"] or ckpt["params"].keys() != params.keys():
+        raise ValueError("Mismatched policy checkpoint")
+    for key, param in params.items():
+        value = ckpt["params"][key]
+        if value.shape != param.shape or value.dtype != param.dtype:
+            raise ValueError(key)
+        param.copy_(value)
+    return ckpt["meta"]
+
+
+def dataset(root, *, smoke=False):
+    tasks, seen = {}, set()
+    for path in sorted(Path(root).rglob("episode.json")):
+        row = Recorded.load(path).episode
+        key = row["suite"], row["task"]
+        identity = key + (row["source"],)
+        if key not in REQUIRED or identity in seen or row["success"] is not True:
+            raise ValueError(f"Bad or duplicate training record: {identity}")
+        if key[0] == "robodojo":
+            if row.get("split") != "train":
+                raise ValueError("RoboDojo requires training layouts")
+        elif int(row["source"].split("_")[-1]) in (0, 11, 33, 40):
+            raise ValueError("Held out LIBERO trajectory")
+        tasks.setdefault(key, []).append(path)
+        seen.add(identity)
+    if not tasks or (not smoke and tasks.keys() != REQUIRED):
+        raise ValueError(f"Missing tasks: {sorted(REQUIRED - tasks.keys())}")
+    return tasks
+
+
+def train_episode(model, processor, record, *, flow_weight, limit=None):
+    row = record.episode
+    family = "robodojo" if row["suite"] == "robodojo" else "libero"
+    policy = EpisodePolicy(model, processor, family, row["instruction"])
+    n = len(row["actions"][:limit])
+    clock = policy.session.clock
+    nflow = sum(bool(clock.targets(t)) and clock.targets(t)[-1] < len(row["frames"])
+                for t in range(0, n * clock.segment, clock.segment))
+    ce, video = 0., 0.
+    for i, action in enumerate(row["actions"][:n]):
+        t = i * clock.segment
+        frames, state = record.observation(clock, t)
+        labels = record.future(clock, t)
+        logp, flow = policy.replay(frames, state, action, targets=labels)
+        loss = -logp.mean() / n
+        ce += loss.item()
+        if flow is not None:
+            video += flow.item() / nflow
+            loss = loss + flow.to(loss.device) * (flow_weight / nflow)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Invalid training loss")
+        loss.backward()
+        detach_history(policy.session)
+        del flow, logp, loss
+    return dict(segments=n, forecasts=nflow, numeric_ce=ce, video_loss=video)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("model", "video", "data", "out"):
+        p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--lr", type=float, default=2e-5)
+    p.add_argument("--flow-weight", type=float, default=.1)
+    p.add_argument("--epochs", type=int, default=1)
+    p.add_argument("--seed", type=int, default=1217)
+    p.add_argument("--smoke", action="store_true")
+    args = p.parse_args()
+    if min(args.lr, args.flow_weight, args.epochs) <= 0:
+        p.error("Expected positive loss weight, learning rate and epochs")
+    tasks = dataset(args.data, smoke=args.smoke)
+    print(json.dumps({"tasks": len(tasks), "episodes": sum(map(len, tasks.values()))}), flush=True)
+    rng = random.Random(args.seed)
+    torch.manual_seed(args.seed)
+    model, processor = load_policy(args.model, args.video)
+    params = list(adapters(model).values())
+    opt = torch.optim.AdamW(params, lr=args.lr, foreach=False)
+    print("trainable", sum(v.numel() for v in params), flush=True)
+    step = 0
+    for epoch in range(args.epochs):
+        queue = [path for paths in tasks.values() for path in paths]
+        rng.shuffle(queue)
+        for path in queue[:1 if args.smoke else None]:
+            step += 1
+            start = time.monotonic()
+            record = Recorded.load(path)
+            opt.zero_grad(set_to_none=True)
+            stats = train_episode(model, processor, record, flow_weight=args.flow_weight,
+                                  limit=5 if args.smoke else None)
+            grad = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+            if grad.item() <= 0:
+                raise ValueError("No gradient")
+            opt.step()
+            print(json.dumps(dict(epoch=epoch, step=step, task=record.episode["task"],
+                                  suite=record.episode["suite"], seconds=time.monotonic() - start,
+                                  grad=grad.item(), **stats)), flush=True)
+        name = "smoke" if args.smoke else f"sft-{epoch+1}"
+        save(model, args.out / (name + ".pt"), stage=name, steps=step, seed=args.seed,
+             tasks=sorted(tasks), episodes=len(queue) if not args.smoke else 1)
+
+
+if __name__ == "__main__":
+    main()
