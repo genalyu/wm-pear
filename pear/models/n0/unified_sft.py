@@ -11,6 +11,7 @@ import torch
 from .episode_policy import Recorded, EpisodePolicy, detach_history
 from .pear_video import N0Experts
 from .sft import adapt_policy
+from .motion_balance import action_loss, fit
 
 
 SUITES = {"libero_goal": 10, "libero_object": 10, "libero_spatial": 10, "libero_10": 10, "libero_90": 90}
@@ -124,7 +125,7 @@ def dataset(root, *, smoke=False):
     return tasks
 
 
-def train_episode(model, processor, record, *, flow_weight, limit=None):
+def train_episode(model, processor, record, *, flow_weight, limit=None, balance=None, snapshots=False):
     row = record.episode
     family = "robodojo" if row["suite"] == "robodojo" else "libero"
     policy = EpisodePolicy(model, processor, family, row["instruction"])
@@ -132,14 +133,18 @@ def train_episode(model, processor, record, *, flow_weight, limit=None):
     clock = policy.session.clock
     nflow = sum(bool(clock.targets(t)) and clock.targets(t)[-1] < len(row["frames"])
                 for t in range(0, n * clock.segment, clock.segment))
-    ce, video = 0., 0.
+    ce, video, weighted, aux = 0., 0., 0., 0.
+    starts = (n + clock.segments - 1) // clock.segments - 1
+    prev = None
     for i, action in enumerate(row["actions"][:n]):
         t = i * clock.segment
         frames, state = record.observation(clock, t)
         labels = record.future(clock, t)
         logp, flow = policy.replay(frames, state, action, targets=labels)
-        loss = -logp.mean() / n
-        ce += loss.item()
+        ce -= logp.mean().item() / n
+        loss = action_loss(logp, policy.transcript.codec, action, prev, balance) / n
+        weighted += loss.item()
+        prev = action
         if flow is not None:
             video += flow.item() / nflow
             loss = loss + flow.to(loss.device) * (flow_weight / nflow)
@@ -148,7 +153,18 @@ def train_episode(model, processor, record, *, flow_weight, limit=None):
         loss.backward()
         detach_history(policy.session)
         del flow, logp, loss
-    return dict(segments=n, forecasts=nflow, numeric_ce=ce, video_loss=video)
+        # Auxiliary visual grounding on LIBERO. Treat a recorded state as an independent reset.
+        # The real chronological session above is never truncated, replayed, or overwritten.
+        if snapshots and family == "libero" and t and clock.qwen(t):
+            reset = EpisodePolicy(model, processor, family, row["instruction"])
+            first = dict(frames[-1], tick=0)
+            lp, _ = reset.replay([first], state, action)
+            extra = action_loss(lp, reset.transcript.codec, action, None, balance) / starts
+            aux += extra.item()
+            (.5 * extra).backward()
+            del extra, lp, reset
+    return dict(segments=n, forecasts=nflow, numeric_ce=ce, weighted_ce=weighted,
+                reset_ce=aux, video_loss=video)
 
 
 def main():
@@ -161,6 +177,9 @@ def main():
     p.add_argument("--seed", type=int, default=1217)
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--resume", type=Path)
+    p.add_argument("--init", type=Path, help="Start a new SFT phase from a completed unified adapter")
+    p.add_argument("--balance-motion", action="store_true")
+    p.add_argument("--ground-resets", action="store_true")
     p.add_argument("--long-first", action="store_true", help="Start with a long X5 trajectory")
     args = p.parse_args()
     if min(args.lr, args.flow_weight, args.epochs) <= 0:
@@ -170,7 +189,18 @@ def main():
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
     torch.backends.cudnn.enabled = False
-    model, processor = load_policy(args.model, args.video)
+    if args.init and args.resume:
+        p.error("Specify init or resume")
+    balance = None
+    if args.balance_motion:
+        balance, audit = fit(Recorded.load(p).episode["actions"] for paths in tasks.values() for p in paths)
+        (args.out / "balance.json").write_text(json.dumps(audit, indent=2))
+    if args.init:
+        info = torch.load(args.init, map_location="meta", weights_only=True)["meta"]
+        if not info["stage"].startswith("sft-") or set(map(tuple, info["tasks"])) != REQUIRED:
+            raise ValueError("Expected a completed unified SFT")
+    model, processor = load_policy(args.model, args.video, init=args.init)
+    options = dict(balance_motion=args.balance_motion, ground_resets=args.ground_resets)
     params = list(adapters(model).values())
     opt = torch.optim.AdamW(params, lr=args.lr, foreach=False)
     print("trainable", sum(v.numel() for v in params), flush=True)
@@ -180,6 +210,8 @@ def main():
         if (history["stage"] != "partial" or history["seed"] != args.seed or args.smoke
                 or args.long_first != history.get("long_first", False)):
             raise ValueError("Training order must match the checkpoint")
+        if any(history.get(k, False) != v for k, v in options.items()):
+            raise ValueError("Mismatched training objective")
         step = history["steps"]
         if "optimizer" in history:
             opt.load_state_dict(history["optimizer"])
@@ -206,7 +238,7 @@ def main():
             print("begin", step, path, len(record.episode["actions"]), flush=True)
             opt.zero_grad(set_to_none=True)
             stats = train_episode(model, processor, record, flow_weight=args.flow_weight,
-                                  limit=5 if args.smoke else None)
+                                  limit=5 if args.smoke else None, balance=balance, snapshots=args.ground_resets)
             grad = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
             if grad.item() <= 0:
                 raise ValueError("No gradient")
@@ -214,14 +246,14 @@ def main():
             if step % 16 == 0:
                 save(model, args.out / "partial.pt", stage="partial", steps=step, seed=args.seed,
                      long_first=args.long_first, optimizer=opt.state_dict(), cpu_rng=torch.get_rng_state(),
-                     cuda_rng=torch.cuda.get_rng_state_all())
+                     cuda_rng=torch.cuda.get_rng_state_all(), **options)
             print(json.dumps(dict(peak_mib=[torch.cuda.max_memory_allocated(i) // 2**20
                                             for i in range(torch.cuda.device_count())], epoch=epoch, step=step, task=record.episode["task"],
                                   suite=record.episode["suite"], seconds=time.monotonic() - start,
                                   grad=grad.item(), **stats)), flush=True)
         name = "smoke" if args.smoke else f"sft-{epoch+1}"
         save(model, args.out / (name + ".pt"), stage=name, steps=step, seed=args.seed,
-             tasks=sorted(tasks), episodes=sum(map(len, tasks.values())) if not args.smoke else 1)
+             tasks=sorted(tasks), episodes=sum(map(len, tasks.values())) if not args.smoke else 1, **options)
 
 
 if __name__ == "__main__":

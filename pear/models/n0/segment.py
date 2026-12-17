@@ -66,6 +66,7 @@ class ActionCodec:
         if action is not None:
             JsonBlockProtocol.check_action(action, self.schema)
         ids, decisions = [], []
+        self.field_sizes = {}
         sent = 0
 
         def choose(symbols):
@@ -95,6 +96,7 @@ class ActionCodec:
                     if abs(v) >= 100 or float(number) != v:
                         raise ValueError(f"Value outside PEAR precision or range: {part}.{key}={v}")
                     teacher = list(number)
+                start = len(decisions)
                 first = choose("-" + digits)
                 if first == "-":
                     first = choose(digits)
@@ -104,6 +106,7 @@ class ActionCodec:
                         raise ValueError("Invalid decimal")
                 for _ in range(decimals):
                     choose(digits)
+                self.field_sizes[part, key] = len(decisions) - start
                 if teacher:
                     raise ValueError("Extra teacher symbols")
         ids.extend(self.encode("}}"))
