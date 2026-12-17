@@ -1,7 +1,6 @@
 """One PEAR-27B + N0 video policy, scoring and acting on the same chronological transcript."""
 
 import json
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,36 +10,6 @@ import torch
 
 from .segment import Transcript, score
 from .streaming import Session
-
-
-@contextmanager
-def long_context(session):
-    """Stage large attention activations on the language shards for long backpropagation windows."""
-    device = session.expert.read.weight.device
-    layers = session.kv
-    if device.type != "cuda" or not torch.is_grad_enabled() or not layers or torch.cuda.device_count() < 3:
-        yield
-        return
-    k = layers[0][0]
-    if k.numel() * k.element_size() < 64 * 1024**2:
-        yield
-        return
-    others = [i for i in range(torch.cuda.device_count()) if i != device.index]
-    allocated = [0] * len(others)
-
-    def pack(t):
-        size = t.numel() * t.element_size()
-        if t.device != device or t.ndim != 4 or size < 64 * 1024**2:
-            return t.detach()
-        i = allocated.index(min(allocated))
-        allocated[i] += size
-        return (device, t.detach().to(torch.device("cuda", others[i])))
-
-    def unpack(item):
-        return item[1].to(item[0]) if isinstance(item, tuple) else item
-
-    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
-        yield
 
 
 def detach_history(session):
@@ -148,9 +117,8 @@ class EpisodePolicy:
                 raise ValueError("Mismatched video horizon")
             losses.append(stream.expert.flow_loss(prepared, targets, [self.instruction]))
 
-        with long_context(stream):
-            result = stream.forward(self.model, self.inputs(data, keep), [event],
-                                    on_video=supervise if targets is not None else None)
+        result = stream.forward(self.model, self.inputs(data, keep), [event],
+                                on_video=supervise if targets is not None else None)
         if (targets is not None) != bool(losses):
             raise ValueError("Unscheduled video labels")
         return score(result.logits, decisions, temperature), losses[0] if losses else None

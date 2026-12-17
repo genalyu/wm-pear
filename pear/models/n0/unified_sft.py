@@ -58,6 +58,12 @@ def load_policy(model_path, video_path, *, rank=8, init=None):
     model.model.n0 = N0Experts(video_path, config.text_config.hidden_size, "cuda:0",
                                n0_lora_rank=rank, video_only=True)
     torch.nn.init.zeros_(model.model.n0.write.weight)
+    world = model.model.n0.world
+    if count >= 3:
+        world.attention_devices = tuple(torch.device("cuda", 1 + i * last // len(world.attn))
+                                        for i in range(len(world.attn)))
+        for layer, target in zip(world.attn, world.attention_devices):
+            layer.to(target)
     if init:
         restore(model, init)
     if not all(p.is_cuda for p in model.parameters()):
@@ -154,6 +160,8 @@ def main():
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--seed", type=int, default=1217)
     p.add_argument("--smoke", action="store_true")
+    p.add_argument("--resume", type=Path)
+    p.add_argument("--long-first", action="store_true", help="Start with a long X5 trajectory")
     args = p.parse_args()
     if min(args.lr, args.flow_weight, args.epochs) <= 0:
         p.error("Expected positive loss weight, learning rate and epochs")
@@ -167,9 +175,30 @@ def main():
     opt = torch.optim.AdamW(params, lr=args.lr, foreach=False)
     print("trainable", sum(v.numel() for v in params), flush=True)
     step = 0
+    if args.resume:
+        history = restore(model, args.resume)
+        if (history["stage"] != "partial" or history["seed"] != args.seed or args.smoke
+                or args.long_first != history.get("long_first", False)):
+            raise ValueError("Training order must match the checkpoint")
+        step = history["steps"]
+        if "optimizer" in history:
+            opt.load_state_dict(history["optimizer"])
+            torch.set_rng_state(history["cpu_rng"])
+            torch.cuda.set_rng_state_all(history["cuda_rng"])
+        else:
+            print("Restored weights only, resetting AdamW", flush=True)
+    skip = step
     for epoch in range(args.epochs):
         queue = [path for paths in tasks.values() for path in paths]
         rng.shuffle(queue)
+        if args.long_first:
+            first = next(x for x in queue if x.parts[-3:] == ("cover_blocks", "episode_0000002", "episode.json"))
+            queue.remove(first)
+            queue.insert(0, first)
+        if skip >= len(queue):
+            skip -= len(queue)
+            continue
+        queue, skip = queue[skip:], 0
         for path in queue[:1 if args.smoke else None]:
             step += 1
             start = time.monotonic()
@@ -183,14 +212,16 @@ def main():
                 raise ValueError("No gradient")
             opt.step()
             if step % 16 == 0:
-                save(model, args.out / "partial.pt", stage="partial", steps=step, seed=args.seed)
+                save(model, args.out / "partial.pt", stage="partial", steps=step, seed=args.seed,
+                     long_first=args.long_first, optimizer=opt.state_dict(), cpu_rng=torch.get_rng_state(),
+                     cuda_rng=torch.cuda.get_rng_state_all())
             print(json.dumps(dict(peak_mib=[torch.cuda.max_memory_allocated(i) // 2**20
                                             for i in range(torch.cuda.device_count())], epoch=epoch, step=step, task=record.episode["task"],
                                   suite=record.episode["suite"], seconds=time.monotonic() - start,
                                   grad=grad.item(), **stats)), flush=True)
         name = "smoke" if args.smoke else f"sft-{epoch+1}"
         save(model, args.out / (name + ".pt"), stage=name, steps=step, seed=args.seed,
-             tasks=sorted(tasks), episodes=len(queue) if not args.smoke else 1)
+             tasks=sorted(tasks), episodes=sum(map(len, tasks.values())) if not args.smoke else 1)
 
 
 if __name__ == "__main__":

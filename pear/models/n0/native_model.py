@@ -238,13 +238,19 @@ class NativeWorld(NativeSensoryFlow, nn.Module):
             if history is None or i not in history:
                 raise ValueError("Missing previous sensory cache for an incomplete frame group")
             k, v = k[:, : sizes[0]], v[:, : sizes[0]]
+        # Keep each shared K/V bank and its attention backward on the same
+        # shard. Only the new rows and their results cross the device boundary.
+        source = q.device
+        if hasattr(self, "attention_devices"):
+            target = self.attention_devices[i]
+            q, k, v = q.to(target), k.to(target), v.to(target)
         if history is not None and i in history:
             old_k, old_v = history[i]
             k = torch.cat((old_k.to(k.device), k), dim=1)
             v = torch.cat((old_v.to(v.device), v), dim=1)
         # One dense attention matrix across ALL three token groups. Split
         # the query rows only after each row has attended to every column.
-        chunks = self.attn[i](q, k, v).split(sizes, dim=1)
+        chunks = self.attn[i](q, k, v).to(source).split(sizes, dim=1)
         text = self.text_context(policy.to(self.text_context.weight.dtype)).to(dtype)
         for (name, (block, residual, gates)), chunk in zip(metadata.items(), chunks[1:]):
             ex = self.experts[name]

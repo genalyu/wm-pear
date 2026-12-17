@@ -174,11 +174,6 @@ class Session:
                     if i in data["video"].get("flow_layers", {}):
                         if forecast is None or not self.clock.forecast(event.tick):
                             del data["video"]["flow_layers"][i]
-                        elif torch.is_grad_enabled() and torch.cuda.device_count() >= 3:
-                            pair = data["video"]["flow_layers"][i]
-                            if pair[0].is_cuda and pair[0].numel() * pair[0].element_size() >= 64 * 1024**2:
-                                device = torch.device("cuda", 1 + i % (torch.cuda.device_count() - 1))
-                                data["video"]["flow_layers"][i] = tuple(z.to(device) for z in pair)
                     offset = end
                 if not ready:
                     parts.append(action_attention(world, i, project(x), self.kv))

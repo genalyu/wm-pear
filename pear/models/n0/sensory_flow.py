@@ -137,11 +137,12 @@ class NativeSensoryFlow:
             k, v = torch.cat(keys, dim=1), torch.cat(values, dim=1)
             if finalize:
                 prepared["video"]["imagined_layers"][i] = (k, v)
+            device = prefix_k.device if prefix_k.is_cuda else k.device
             hidden = attention(
-                torch.cat(queries, dim=1),
-                torch.cat((prefix_k.to(k.device), k), dim=1),
-                torch.cat((prefix_v.to(v.device), v), dim=1),
-            )
+                torch.cat(queries, dim=1).to(device),
+                torch.cat((prefix_k.to(device), k.to(device)), dim=1),
+                torch.cat((prefix_v.to(device), v.to(device)), dim=1),
+            ).to(k.device)
             for name, chunk, (block, residual, gates) in zip(names, hidden.split(sizes, dim=1), residuals):
                 states[name] = block.post_attn(
                     residual, chunk, *gates, texts[name], do_cross_attn=self.experts[name].do_cross_attn
