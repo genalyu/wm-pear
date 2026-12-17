@@ -1,7 +1,6 @@
 """Launch versioned group rollouts or paired held-out evaluation using one unified policy."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import random
@@ -9,14 +8,9 @@ import time
 
 import torch
 
-from .stream_collect import collect
+from .replicas import digest, samplers, run_group
 from .stream_grpo import update
 from .unified_sft import REQUIRED, SUITES, adapters, load_policy, save
-
-
-def digest(path):
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def cases(split, layout_counts, seed):
@@ -66,6 +60,22 @@ def check_stage(path, split):
     return meta
 
 
+def schedule(args):
+    return {key: getattr(args, key) for key in ("seed", "group_size", "temperature", "lr")}
+
+
+def resume_meta(args, queue):
+    meta = torch.load(args.resume, map_location="cpu", weights_only=True)["meta"]
+    if (meta["stage"] != "sampling" or meta["initial"] != digest(args.checkpoint)
+            or meta["schedule"] != schedule(args) or meta["queue"] != queue
+            or not 0 < meta["index"] <= len(queue) or "optimizer" not in meta):
+        raise ValueError("Invalid GRPO resume point")
+    prefix = {(c["suite"], c["task"]) for c in queue[:meta["index"]]}
+    if set(map(tuple, meta["sampled"])) != prefix:
+        raise ValueError("GRPO coverage does not match the completed prefix")
+    return meta
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "video", "checkpoint", "layouts", "libero", "dojo", "out"):
@@ -78,12 +88,16 @@ def main():
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--shards", type=int, default=1)
     p.add_argument("--validation-cases", type=int, nargs="+", help="Indices in the validation roster")
+    p.add_argument("--replicas", type=int, default=1, help="Concurrent sampling copies for a single GRPO group")
+    p.add_argument("--resume", type=Path, help="Continue GRPO with its optimizer and immutable task order")
     args = p.parse_args()
     training = args.split == "train"
     if not 0 <= args.shard < args.shards or training and args.shards != 1:
         p.error("Only immutable evaluation checkpoints can be split across independent jobs")
     if args.group_size < 2 or args.temperature <= 0 or args.lr <= 0:
         p.error("Invalid GRPO settings")
+    if not 1 <= args.replicas <= (args.group_size if training else 1):
+        p.error("Use replicas only within one training group")
     meta = check_stage(args.checkpoint, args.split)
     manifest = json.loads(args.layouts.read_text())
     queue = list(cases(args.split, manifest, args.seed))
@@ -97,31 +111,49 @@ def main():
     queue = queue[args.shard::args.shards]
     if not queue:
         p.error("Empty work shard")
+    if args.resume:
+        if not training:
+            p.error("Resume is only supported for GRPO")
+        meta = resume_meta(args, queue)
+        args.checkpoint = args.resume
     args.out.mkdir(parents=True, exist_ok=False)
-    torch.backends.cudnn.enabled = False
-    torch.manual_seed(args.seed)
-    version = digest(args.checkpoint)
-    start_version = version
+    with samplers(args) as (main_sampler, pools):
+        run(args, meta, queue, main_sampler, pools)
+
+
+def run(args, meta, queue, main_sampler, pools):
+    training = args.split == "train"
+    checkpoint = args.checkpoint
+    version = start_version = main_sampler.version
     print("queue", len(queue), "policy", version, flush=True)
-    model, processor = load_policy(args.model, args.video, init=args.checkpoint)
+    model, processor = main_sampler.model, main_sampler.processor
     optimizer = torch.optim.AdamW(adapters(model).values(), lr=args.lr, foreach=False) if training else None
     sampled = set()
     updates = meta.get("updates", 0)
+    offset = 0
+    prior_updates = updates
+    if args.resume:
+        optimizer.load_state_dict(meta.pop("optimizer"))
+        sampled = set(map(tuple, meta["sampled"]))
+        offset = meta["index"]
+        start_version = meta["initial"]
+        prior_updates = meta["prior_updates"]
     with (args.out / "results.jsonl").open("x") as log:
-        for index, case in enumerate(queue):
+        for index, case in enumerate(queue[offset:], offset):
             start = time.monotonic()
             command = sim_command(case, args.libero, args.dojo)
-            group, results = [], []
+            requests, results = [], []
             for member in range(args.group_size if training else 1):
                 global_index = args.shard + index * args.shards
                 seed = args.seed + global_index * args.group_size + member
                 folder = args.out / f"case-{global_index}-{member}"
                 print("start", global_index, member, case, flush=True)
-                record = collect(model, processor, folder, command, case, policy_id=version, seed=seed,
-                                 temperature=args.temperature if training else 0.)
+                requests.append(dict(directory=folder, command=command, case=case, policy_id=version, seed=seed,
+                                     temperature=args.temperature if training else 0.))
+            group = run_group(main_sampler, pools, checkpoint, requests)
+            for record in group:
                 d = record.episode
-                results.append(dict(sample_seed=seed, success=d["success"], steps=len(d["steps"])))
-                group.append(record)
+                results.append(dict(sample_seed=d["seed"], success=d["success"], steps=len(d["steps"])))
             before = version
             stats = {}
             if training:
@@ -129,10 +161,12 @@ def main():
                 sampled.add((case["suite"], case["task"]))
                 if stats["updated"]:
                     updates += 1
-                    path = args.out / "grpo.pt"
-                    save(model, path, stage=f"grpo-{updates}", parent=before, initial=start_version,
-                         tasks=sorted(REQUIRED), sampled=sorted(sampled), updates=updates, seed=args.seed)
-                    version = digest(path)
+                if stats["updated"] or (index + 1) % 4 == 0 or index + 1 == len(queue):
+                    checkpoint = args.out / "progress.pt"
+                    save(model, checkpoint, stage="sampling", parent=before, initial=start_version,
+                         tasks=sorted(REQUIRED), sampled=sorted(sampled), updates=updates, prior_updates=prior_updates,
+                         index=index + 1, schedule=schedule(args), queue=queue, optimizer=optimizer.state_dict())
+                    version = main_sampler.version = digest(checkpoint)
             for record in group:
                 # Only discard transient simulator RGBs in this new rollout after replay.
                 # Keep the complete action/state trace, old log probabilities and simulator log.
@@ -142,7 +176,7 @@ def main():
             print(json.dumps(row), file=log, flush=True)
             print(json.dumps(row), flush=True)
     if training:
-        if sampled != REQUIRED or updates <= meta.get("updates", 0):
+        if sampled != REQUIRED or updates <= prior_updates:
             raise RuntimeError("Incomplete training or all outcome groups were constant")
         save(model, args.out / "final.pt", stage=f"grpo-{updates}", initial=start_version,
              tasks=sorted(REQUIRED), sampled=sorted(sampled), updates=updates, seed=args.seed)

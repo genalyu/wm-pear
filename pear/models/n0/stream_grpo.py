@@ -21,6 +21,8 @@ def advantages(group, policy_id):
         if task not in REQUIRED:
             raise ValueError("Unexpected training task")
         if task[0] == "robodojo":
+            if d["layout_set"] != 1 or not 0 <= d["layout_id"] < 10 or d["config_name"] != "arx_x5":
+                raise ValueError("Expected a separate X5 training layout")
             scene = (d["layout_set"], d["layout_id"], d["random_seed"], d["config_name"])
         else:
             if d["trial"] in (0, 11, 33, 40) or not 0 <= d["trial"] < 50:
