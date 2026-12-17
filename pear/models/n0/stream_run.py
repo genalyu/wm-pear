@@ -77,6 +77,7 @@ def main():
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--shards", type=int, default=1)
+    p.add_argument("--validation-cases", type=int, nargs="+", help="Indices in the validation roster")
     args = p.parse_args()
     training = args.split == "train"
     if not 0 <= args.shard < args.shards or training and args.shards != 1:
@@ -86,15 +87,22 @@ def main():
     meta = check_stage(args.checkpoint, args.split)
     manifest = json.loads(args.layouts.read_text())
     queue = list(cases(args.split, manifest, args.seed))
+    if args.validation_cases is not None:
+        ids = args.validation_cases
+        if args.split != "validation" or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= len(queue):
+            p.error("Invalid validation subset")
+        queue = [queue[i] for i in ids]
     if training:
         random.Random(args.seed).shuffle(queue)
     queue = queue[args.shard::args.shards]
     if not queue:
         p.error("Empty work shard")
     args.out.mkdir(parents=True, exist_ok=False)
+    torch.backends.cudnn.enabled = False
     torch.manual_seed(args.seed)
     version = digest(args.checkpoint)
     start_version = version
+    print("queue", len(queue), "policy", version, flush=True)
     model, processor = load_policy(args.model, args.video, init=args.checkpoint)
     optimizer = torch.optim.AdamW(adapters(model).values(), lr=args.lr, foreach=False) if training else None
     sampled = set()
@@ -108,6 +116,7 @@ def main():
                 global_index = args.shard + index * args.shards
                 seed = args.seed + global_index * args.group_size + member
                 folder = args.out / f"case-{global_index}-{member}"
+                print("start", global_index, member, case, flush=True)
                 record = collect(model, processor, folder, command, case, policy_id=version, seed=seed,
                                  temperature=args.temperature if training else 0.)
                 d = record.episode
@@ -124,6 +133,11 @@ def main():
                     save(model, path, stage=f"grpo-{updates}", parent=before, initial=start_version,
                          tasks=sorted(REQUIRED), sampled=sorted(sampled), updates=updates, seed=args.seed)
                     version = digest(path)
+            for record in group:
+                # Only discard transient simulator RGBs in this new rollout after replay.
+                # Keep the complete action/state trace, old log probabilities and simulator log.
+                for frame in record.root.glob("*.png"):
+                    frame.unlink()
             row = dict(case=case, version=before, elapsed=time.monotonic() - start, results=results, **stats)
             print(json.dumps(row), file=log, flush=True)
             print(json.dumps(row), flush=True)

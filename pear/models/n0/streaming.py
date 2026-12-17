@@ -68,6 +68,25 @@ class Event:
             raise ValueError("Qwen image cadence mismatch")
 
 
+def append_suffix(prefix, extra):
+    """Append to private decode storage. Never mutate teacher or forecast inputs."""
+    extra = extra.to(prefix)
+    if torch.is_grad_enabled() or prefix.requires_grad:
+        return torch.cat((prefix, extra), dim=1)
+    n = prefix.size(1)
+    end = n + extra.size(1)
+    # Only reuse a view of a buffer allocated here. The first append after
+    # each sensory exchange copies the prefix once. Older views stop at n.
+    storage = getattr(prefix, "_decode_buffer", None)
+    if storage is None or end > storage.size(1):
+        storage = prefix.new_empty(1, end + 256, *prefix.shape[2:])
+        storage[:, :n].copy_(prefix)
+    storage[:, n:end].copy_(extra)
+    view = storage[:, :end]
+    view._decode_buffer = storage
+    return view
+
+
 def action_attention(world, layer, policy, cache):
     """Only past and current keys are visible within a teacher-forced suffix."""
     if layer not in cache:
@@ -77,8 +96,8 @@ def action_attention(world, layer, policy, cache):
         1, policy.shape[1], 3, world.nheads, world.head_dim
     ).unbind(2)
     pk, pv = cache[layer]
-    k = torch.cat((pk, k.to(pk)), 1)
-    v = torch.cat((pv, v.to(pv)), 1)
+    k = append_suffix(pk, k)
+    v = append_suffix(pv, v)
     # Rectangular suffix, with the diagonal aligned at the lower right.
     mask = None
     if q.size(1) > 1:

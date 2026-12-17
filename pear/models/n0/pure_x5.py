@@ -141,6 +141,8 @@ def main():
             start = time.monotonic()
             case = specs[i]
             result = trial(llm, tokenizer, args.out / f"episode-{i}", args.dojo, case, 1217 + i * 10000)
+            for frame in (args.out / f"episode-{i}").glob("*.png"):
+                frame.unlink()
             row = dict(case=case, results=[result], version="pure-pear", elapsed=time.monotonic() - start)
             print(json.dumps(row), file=results, flush=True)
             print(json.dumps(row), flush=True)
