@@ -76,6 +76,25 @@ class StreamTest(unittest.TestCase):
         altered = self.run_layers(Session(self.expert), x, self.events())
         torch.testing.assert_close(base[:, :3], altered[:, :3])
 
+    def test_sharded_head(self):
+        def inner(input_ids, **kwargs):
+            return SimpleNamespace(last_hidden_state=self.run_plain(input_ids), past_key_values=object())
+
+        head = nn.Linear(4, 9)
+        inner.language_model = SimpleNamespace(layers=self.layers)
+        model = SimpleNamespace(model=inner, training=False, lm_head=head)
+        ev = self.events(4)[0]
+        rows = torch.tensor([1, 3])
+        args = dict(input_ids=self.x[:, :4], image_grid_thw=torch.ones(2, 3))
+        result = Session(self.expert).forward(model, dict(**args, logits_to_keep=rows), [ev])
+        reference = Session(self.expert).forward(model, dict(**args, logits_to_keep=4), [ev])
+        torch.testing.assert_close(result.logits, reference.logits[:, rows])
+
+    def run_plain(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
     def test_reject_future(self):
         events = self.events()
         events[1].frames[-1]["tick"] += 1

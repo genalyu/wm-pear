@@ -17,12 +17,25 @@ def detach_history(session):
     for layer, pair in session.kv.items():
         session.kv[layer] = tuple(x.detach() for x in pair)
     cache = session.language
+    if hasattr(cache, "get_recurrent_state") and not hasattr(cache, "_read_snapshot"):
+        # This runtime updates the recurrent destination in place. Backward still needs
+        # the incoming state to differentiate the new segment.
+        import weakref
+        read = type(cache).get_recurrent_state
+        owner = weakref.ref(cache)
+
+        def snapshot(*args, **kwargs):
+            state = read(owner(), *args, **kwargs)
+            return state.clone() if isinstance(state, torch.Tensor) else state
+
+        cache.get_recurrent_state = snapshot
+        cache._read_snapshot = True
     for layer in getattr(cache, "layers", [cache]):
         for k, v in vars(layer).items():
             if isinstance(v, torch.Tensor) and v.requires_grad:
                 setattr(layer, k, v.detach())
-            elif isinstance(v, list):
-                for i, x in enumerate(v):
+            elif isinstance(v, (list, dict)):
+                for i, x in (v.items() if isinstance(v, dict) else enumerate(v)):
                     if isinstance(x, torch.Tensor) and x.requires_grad:
                         v[i] = x.detach()
 
@@ -141,6 +154,8 @@ class EpisodePolicy:
         def sample(ids, choices):
             logits = consume(ids).logits[0, -1, list(choices)].float()
             probs = (logits / (temperature or 1.)).log_softmax(-1)
+            if generator is not None:
+                probs = probs.to(generator.device)
             idx = (torch.multinomial(probs.exp(), 1, generator=generator).item()
                    if temperature else probs.argmax().item())
             log_probs.append(probs[idx])

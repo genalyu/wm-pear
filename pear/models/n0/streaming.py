@@ -188,7 +188,20 @@ class Session:
             raise ValueError("Stale or missing Qwen camera inputs")
         with parallel_heads(self.expert, on_video) as launch:
             with self._layers(model.model.language_model.layers, events, launch if on_video else None):
-                result = model(**inputs, past_key_values=self.language, use_cache=cache)
+                if "logits_to_keep" in inputs and hasattr(model, "lm_head"):
+                    # Accelerate relocates arguments of the outer model to its input GPU.
+                    # Select rows where the decoder actually returns its last hidden state.
+                    from types import SimpleNamespace
+
+                    kwargs = dict(inputs)
+                    keep = kwargs.pop("logits_to_keep")
+                    result = model.model(**kwargs, past_key_values=self.language, use_cache=cache)
+                    hidden = result.last_hidden_state
+                    index = keep.to(hidden.device) if isinstance(keep, torch.Tensor) else slice(-keep, None)
+                    logits = model.lm_head(hidden[:, index].to(model.lm_head.weight.device))
+                    result = SimpleNamespace(logits=logits, past_key_values=result.past_key_values)
+                else:
+                    result = model(**inputs, past_key_values=self.language, use_cache=cache)
         if cache:
             self.language = result.past_key_values
             if self.language is None:
