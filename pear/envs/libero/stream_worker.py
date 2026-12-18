@@ -11,12 +11,19 @@ from pear.agent_loop.protocol import JsonBlockProtocol
 from pear.envs.libero.env import LiberoEnv, MotionController
 
 
-def run(suite, task, trial, receive, send):
+def run(suite, task, trial, receive, send, reset=None):
     env = LiberoEnv(suite, task, trial)
     limit = env.MAX_STEP_N_BY_SUITE[suite]
     tick = 0
     try:
         obs = env._open_scene()
+        if reset is not None:
+            from pear.models.n0.recovery import reset_scene
+            path, case = reset
+            if (case["suite"], case["task"], case["trial"]) != (suite, task, trial):
+                raise ValueError("Wrong training reset")
+            obs = reset_scene(env, path, case, MotionController)
+            limit = min(limit, case["train_limit"])
         instruction = re.sub(r"\b(left|right)\b", lambda m: env.MIRRORED_SIDE_BY_SIDE[m.group(1)],
                              str(env._benchmark().get_task(task).language))
 
@@ -54,5 +61,8 @@ def run(suite, task, trial, receive, send):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) not in (4, 6):
+        raise ValueError("Invalid simulator command")
     run(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]),
-        lambda: json.loads(input()), lambda result: print("OBS " + json.dumps(result), flush=True))
+        lambda: json.loads(input()), lambda result: print("OBS " + json.dumps(result), flush=True),
+        reset=(sys.argv[4], json.loads(sys.argv[5])) if len(sys.argv) == 6 else None)

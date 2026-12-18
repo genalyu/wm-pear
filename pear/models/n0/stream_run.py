@@ -41,13 +41,19 @@ def cases(split, layout_counts, seed):
                        config_name="arx_x5", random_seed=7, split=split)
 
 
-def sim_command(case, libero, dojo):
+def sim_command(case, libero, dojo, starts=None):
     if case["suite"] == "robodojo":
         if not dojo:
             raise ValueError("A RoboDojo simulator launcher is required")
         return [str(dojo.resolve()), json.dumps(case)]
-    return [str(libero.resolve()), "-m", "pear.envs.libero.stream_worker",
-            case["suite"], str(case["task"]), str(case["trial"])]
+    command = [str(libero.resolve()), "-m", "pear.envs.libero.stream_worker",
+               case["suite"], str(case["task"]), str(case["trial"])]
+    if "reset_sha256" in case:
+        if case["split"] != "train" or not starts:
+            raise ValueError("No demonstration starts for evaluation")
+        path = starts / f'{case["suite"]}-{case["task"]:02d}.json'
+        command.extend([str(path.resolve()), json.dumps(case)])
+    return command
 
 
 def check_stage(path, split):
@@ -55,7 +61,7 @@ def check_stage(path, split):
     meta = state["meta"]
     if not meta.get("stage", "").startswith(("sft-", "grpo-")) or set(map(tuple, meta["tasks"])) != REQUIRED:
         raise ValueError("Expected a unified policy trained on every task")
-    if split == "test" and (not meta["stage"].startswith("grpo-") or meta.get("updates", 0) < 1
+    if split == "test" and (meta.get("recovery") or not meta["stage"].startswith("grpo-") or meta.get("updates", 0) < 1
                             or set(map(tuple, meta["sampled"])) != REQUIRED):
         raise ValueError("Final evaluation requires complete GRPO sampling and at least one actual update")
     return meta
@@ -102,6 +108,8 @@ def main():
     p.add_argument("--validation-cases", type=int, nargs="+", help="Indices in the validation roster")
     p.add_argument("--replicas", type=int, default=1, help="Concurrent sampling copies for a single GRPO group")
     p.add_argument("--resume", type=Path, help="Continue GRPO with its optimizer and immutable task order")
+    p.add_argument("--starts", type=Path, help="Verified LIBERO controller prefixes for recovery GRPO only")
+    p.add_argument("--train-limit", type=int, default=48, help="Native steps after a recovery reset")
     p.add_argument("--prior", type=Path, nargs="+", default=[], help="Read-only previous evaluation results.jsonl")
     args = p.parse_args()
     training = args.split == "train"
@@ -121,6 +129,9 @@ def main():
         if args.split != "validation" or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= len(queue):
             p.error("Invalid validation subset")
         queue = [queue[i] for i in ids]
+    if args.starts:
+        from .recovery import apply_starts
+        apply_starts(queue, args.starts, args.train_limit)
     if training:
         random.Random(args.seed).shuffle(queue)
     if training and args.prior:
@@ -168,7 +179,7 @@ def run(args, meta, queue, main_sampler, pools, done):
                 print(json.dumps(done[global_index]), file=log, flush=True)
                 continue
             start = time.monotonic()
-            command = sim_command(case, args.libero, args.dojo)
+            command = sim_command(case, args.libero, args.dojo, args.starts)
             requests, results = [], []
             for member in range(args.group_size if training else 1):
                 seed = args.seed + global_index * args.group_size + member
@@ -206,7 +217,8 @@ def run(args, meta, queue, main_sampler, pools, done):
         if sampled != REQUIRED or updates <= prior_updates:
             raise RuntimeError("Incomplete training or all outcome groups were constant")
         save(model, args.out / "final.pt", stage=f"grpo-{updates}", initial=start_version,
-             tasks=sorted(REQUIRED), sampled=sorted(sampled), updates=updates, seed=args.seed)
+             tasks=sorted(REQUIRED), sampled=sorted(sampled), updates=updates, seed=args.seed,
+             recovery=bool(args.starts))
     (args.out / "COMPLETE").touch()
 
 
