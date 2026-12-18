@@ -28,6 +28,9 @@ def advantages(group, policy_id):
             if d["trial"] in (0, 11, 33, 40) or not 0 <= d["trial"] < 50:
                 raise ValueError("Held out or invalid LIBERO trial")
             scene = (d["trial"], d.get("reset_sha256"), d.get("train_limit"))
+            if "reset_sha256" in d:
+                state = d["frames"][0]["state"]
+                scene += (tuple((p, k, v) for p, fields in sorted(state.items()) for k, v in sorted(fields.items())),)
         keys.add((task, scene, d["instruction"], d["temperature"]))
         seen.add(d["seed"])
         rewards.append(float(d["success"]))

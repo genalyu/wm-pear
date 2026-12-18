@@ -85,8 +85,9 @@ def reset_scene(env, path, case, controller):
         obs, _, done, _ = env.scene.step(np.asarray(u))
         if done:
             raise ValueError("Demonstration prefix reached terminal before the policy")
-    if controller.state(env.scene, obs) != row["state"]:
-        raise ValueError("Controller replay diverged from the verified state")
+    actual = controller.state(env.scene, obs)
+    if actual != row["state"]:
+        raise ValueError(f"Reset mismatch for {case}: expected {row['state']}, measured {actual}")
     return obs
 
 

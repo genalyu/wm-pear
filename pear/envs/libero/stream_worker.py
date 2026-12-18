@@ -12,7 +12,10 @@ from pear.envs.libero.env import LiberoEnv, MotionController
 
 
 def run(suite, task, trial, receive, send, reset=None):
-    env = LiberoEnv(suite, task, trial)
+    # Demonstration conversion always constructed the environment with index zero
+    # before replacing its simulator state. Match that bootstrap for recovery only.
+    # No bootstrap frame or action reaches the policy or the return.
+    env = LiberoEnv(suite, task, 0 if reset is not None else trial)
     limit = env.MAX_STEP_N_BY_SUITE[suite]
     tick = 0
     try:
