@@ -108,11 +108,15 @@ def main():
     p.add_argument("--validation-cases", type=int, nargs="+", help="Indices in the validation roster")
     p.add_argument("--replicas", type=int, default=1, help="Concurrent sampling copies for a single GRPO group")
     p.add_argument("--resume", type=Path, help="Continue GRPO with its optimizer and immutable task order")
+    p.add_argument("--reuse-complete", action="store_true",
+                   help="Check the resume directory for already finished on-policy training members")
     p.add_argument("--starts", type=Path, help="Verified LIBERO controller prefixes for recovery GRPO only")
     p.add_argument("--train-limit", type=int, default=48, help="Native steps after a recovery reset")
     p.add_argument("--prior", type=Path, nargs="+", default=[], help="Read-only previous evaluation results.jsonl")
     args = p.parse_args()
     training = args.split == "train"
+    if args.reuse_complete and (not training or not args.resume):
+        p.error("Reusing training members requires a matching GRPO resume point")
     if args.sample_validation and (args.split != "validation" or args.prior):
         p.error("Stochastic validation requires new, non-test episodes")
     if not 0 <= args.shard < args.shards or training and args.shards != 1:
@@ -187,7 +191,8 @@ def run(args, meta, queue, main_sampler, pools, done):
                 print("start", global_index, member, case, flush=True)
                 requests.append(dict(directory=folder, command=command, case=case, policy_id=version, seed=seed,
                                      temperature=args.temperature if training or args.sample_validation else 0.))
-            group = run_group(main_sampler, pools, checkpoint, requests)
+            previous_root = args.resume.parent if args.reuse_complete else None
+            group = run_group(main_sampler, pools, checkpoint, requests, previous=previous_root)
             for record in group:
                 d = record.episode
                 results.append(dict(sample_seed=d["seed"], success=d["success"], steps=len(d["steps"]),
@@ -205,12 +210,16 @@ def run(args, meta, queue, main_sampler, pools, done):
                          tasks=sorted(REQUIRED), sampled=sorted(sampled), updates=updates, prior_updates=prior_updates,
                          index=index + 1, schedule=schedule(args), queue=queue, optimizer=optimizer.state_dict())
                     version = main_sampler.version = digest(checkpoint)
+            reused = []
             for record in group:
+                if record.root.parent.resolve() != args.out.resolve():
+                    reused.append(record.episode["seed"])
+                    continue
                 # Only discard transient simulator RGBs in this new rollout after replay.
                 # Keep the complete action/state trace, old log probabilities and simulator log.
                 for frame in record.root.glob("*.png"):
                     frame.unlink()
-            row = dict(case=case, version=before, elapsed=time.monotonic() - start, results=results, **stats)
+            row = dict(case=case, version=before, elapsed=time.monotonic() - start, results=results, reused=reused, **stats)
             print(json.dumps(row), file=log, flush=True)
             print(json.dumps(row), flush=True)
     if training:

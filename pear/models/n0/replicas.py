@@ -82,21 +82,47 @@ def samplers(args):
         yield main, pools
 
 
-def run_group(main, pools, checkpoint, requests):
+def recover_member(previous, request):
+    """Reuse only a finished member from this exact checkpoint and training case."""
+    if previous is None or request["case"]["split"] != "train":
+        return None
+    path = previous / Path(request["directory"]).name / "episode.json"
+    if not path.is_file():
+        return None
+    record = Recorded.load(path)
+    d = record.episode
+    if (d["policy_id"] != request["policy_id"] or d["seed"] != request["seed"]
+            or d["temperature"] != request["temperature"] or type(d["success"]) is not bool
+            or any(d[k] != v for k, v in request["case"].items())
+            or len(d["steps"]) + 1 != len(d["frames"])
+            or len(d["old_logp"]) != len(d["actions"])):
+        return None
+    # Replay may need all images. Never alter a mounted previous job.
+    images = [name for frame in d["frames"] for name in frame["rgb"]]
+    if any(Path(name).name != name or not (record.root / name).is_file() for name in images):
+        return None
+    return record
+
+
+def run_group(main, pools, checkpoint, requests, previous=None):
     count = len(pools) + 1
     if len(requests) < count:
         raise ValueError("Need at least one rollout per sampler")
-    futures = [pool.submit(sample, checkpoint, requests[i::count]) for i, pool in enumerate(pools, 1)]
-    version = main.run(checkpoint, requests[::count])
-    versions = [job.result() for job in futures]
-    if any(v != version for v in versions):
-        raise RuntimeError("Drifting behavior policy")
-    records = []
-    for request in requests:
-        record = Recorded.load(Path(request["directory"]) / "episode.json")
-        data = record.episode
-        if (data["policy_id"] != version or data["seed"] != request["seed"]
+    records = [recover_member(previous, req) for req in requests]
+    pending = [req for rec, req in zip(records, requests) if rec is None]
+    if pending:
+        futures = [pool.submit(sample, checkpoint, pending[i::count])
+                   for i, pool in enumerate(pools, 1) if i < len(pending)]
+        version = main.run(checkpoint, pending[::count])
+        if any(job.result() != version for job in futures):
+            raise RuntimeError("Drifting behavior policy")
+    for i, request in enumerate(requests):
+        if records[i] is None:
+            records[i] = Recorded.load(Path(request["directory"]) / "episode.json")
+        else:
+            print("recovered member", request["seed"], records[i].root, flush=True)
+        data = records[i].episode
+        if (data["policy_id"] != main.version or data["seed"] != request["seed"]
                 or any(data[k] != v for k, v in request["case"].items())):
             raise RuntimeError("Incorrect rollout identity")
-        records.append(record)
     return records
