@@ -119,10 +119,22 @@ def main():
     layout = Path(os.environ["ROBODOJO_ASSETS_ROOT"]) / "Assets/Eval_Layout/RoboDojo/arx_x5"
     if not (layout / str(case["layout_set"]) / f'{case["task"]}_{case["layout_id"]}.json').is_file():
         raise FileNotFoundError("Missing X5 layout")
+    import traceback
+
+    def send(obs):
+        payload = json.dumps(obs, allow_nan=False)
+        if not obs["steps"] and not obs["done"]:
+            Path("scene-ready").touch()
+        print("OBS " + payload, flush=True)
+
     app = launch()
     try:
-        run(backend(app, case), lambda: json.loads(input()),
-            lambda obs: print("OBS " + json.dumps(obs, allow_nan=False), flush=True), pure=case.get("pure", False))
+        run(backend(app, case), lambda: json.loads(input()), send, pure=case.get("pure", False))
+    except Exception:
+        # Isaac Kit can exit the interpreter in app.close(), masking reset errors.
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise
     finally:
         app.close()
 
