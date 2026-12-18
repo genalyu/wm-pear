@@ -52,6 +52,10 @@ def generate_inputs(tokenizer, directory, messages, feedback, seed):
                            stop_token_ids=[248046, 248044]))
 
 
+class SceneStartError(RuntimeError):
+    """The simulator exited without supplying the first observation."""
+
+
 def trial(llm, tokenizer, directory, launcher, case, seed):
     directory.mkdir()
     base = Path(__file__).resolve().parents[2] / "envs"
@@ -103,6 +107,8 @@ def trial(llm, tokenizer, directory, launcher, case, seed):
                 print(json.dumps(action, allow_nan=False), file=worker.stdin, flush=True)
                 turn += 1
             if not reason:
+                if not turn and not (directory / "scene-ready").exists():
+                    raise SceneStartError(f"Reset failed before observation: {case}")
                 raise RuntimeError("Simulator failed before returning a terminal state")
             if reason in ("success", "terminal"):
                 worker.stdin.close()
@@ -140,6 +146,7 @@ def main():
               max_model_len=260096, max_num_seqs=1, max_num_batched_tokens=8192, gpu_memory_utilization=.90,
               enable_prefix_caching=True, limit_mm_per_prompt={"image": 1016, "video": 0},
               enforce_eager=True, skip_mm_profiling=True, generation_config="vllm")
+    missing = []
     with (args.out / "results.jsonl").open("x") as results:
         for i in range(args.shard, len(specs), args.shards):
             if i in done:
@@ -147,12 +154,22 @@ def main():
                 continue
             start = time.monotonic()
             case = specs[i]
-            result = trial(llm, tokenizer, args.out / f"episode-{i}", args.dojo, case, seeds[i])
+            try:
+                result = trial(llm, tokenizer, args.out / f"episode-{i}", args.dojo, case, seeds[i])
+            except SceneStartError as exc:
+                missing.append(i)
+                print(str(exc), flush=True)
+                (args.out / "missing.json").write_text(json.dumps(missing))
+                if len(missing) >= 3 and missing[-3:] == [i - 2 * args.shards, i - args.shards, i]:
+                    raise
+                continue
             for frame in (args.out / f"episode-{i}").glob("*.png"):
                 frame.unlink()
             row = dict(case=case, results=[result], version="pure-pear", elapsed=time.monotonic() - start)
             print(json.dumps(row), file=results, flush=True)
             print(json.dumps(row), flush=True)
+    if missing:
+        raise RuntimeError(f"Missing scene indices {missing}. Resume with --prior after fixing simulator inputs.")
     (args.out / "COMPLETE").touch()
 
 
