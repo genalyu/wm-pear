@@ -125,7 +125,8 @@ def dataset(root, *, smoke=False):
     return tasks
 
 
-def train_episode(model, processor, record, *, flow_weight, limit=None, balance=None, snapshots=False):
+def train_episode(model, processor, record, *, flow_weight, limit=None, balance=None, snapshots=False, travel=False):
+    from .start_chunks import translation_loss
     row = record.episode
     family = "robodojo" if row["suite"] == "robodojo" else "libero"
     policy = EpisodePolicy(model, processor, family, row["instruction"])
@@ -142,7 +143,8 @@ def train_episode(model, processor, record, *, flow_weight, limit=None, balance=
         labels = record.future(clock, t)
         logp, flow = policy.replay(frames, state, action, targets=labels)
         ce -= logp.mean().item() / n
-        loss = action_loss(logp, policy.transcript.codec, action, prev, balance) / n
+        loss = (translation_loss(logp, policy.transcript.codec, action) if travel else
+                action_loss(logp, policy.transcript.codec, action, prev, balance)) / n
         weighted += loss.item()
         prev = action
         if flow is not None:
@@ -167,6 +169,57 @@ def train_episode(model, processor, record, *, flow_weight, limit=None, balance=
                 reset_ce=aux, video_loss=video)
 
 
+@torch.no_grad()
+def probe(model, processor, tasks, step):
+    """Audit greedy starts on fixed training examples. This is not closed-loop validation."""
+    errors, baseline, moving, matched = [], [], 0, 0
+    with torch.random.fork_rng():
+        torch.manual_seed(1)
+        for (suite, task), paths in sorted(tasks.items()):
+            if suite != "robodojo" and task not in (0, 1, 2):
+                continue
+            record = Recorded.load(paths[0])
+            row = record.episode
+            family = "robodojo" if suite == "robodojo" else "libero"
+            policy = EpisodePolicy(model, processor, family, row["instruction"])
+            obs, state = record.observation(policy.session.clock, 0)
+            action, _, _ = policy.act(obs, state)
+            target = row["actions"][0]
+            parts = [k for k in target if k.endswith("arm")]
+            pairs = [(action[p][q], target[p][q]) for p in parts for q in ("x", "y", "z")]
+            errors.extend(abs(a - b) for a, b in pairs)
+            baseline.extend(abs(b) for a, b in pairs)
+            moving += int(any(abs(a) >= .2 for a, _ in pairs))
+            matched += sum(int(a * b > 0 and abs(a) >= .2 and abs(b) >= .2) for a, b in pairs)
+            print(json.dumps(dict(probe=step, suite=suite, task=task, predicted=action, target=target)), flush=True)
+            del policy
+    print(json.dumps(dict(start_audit=step, moving=moving, matching_axes=matched,
+                          active_axes=sum(x >= .2 for x in baseline), mae=sum(errors) / len(errors),
+                          stationary_mae=sum(baseline) / len(baseline))), flush=True)
+
+
+def start_training(model, processor, tasks, args, params):
+    from .start_chunks import schedule, clip
+    opt = torch.optim.AdamW(params, lr=args.lr, foreach=False)
+    count = 0
+    probe(model, processor, tasks, count)
+    for path, start, rng in schedule(tasks, args.start_rounds, args.seed):
+        record = Recorded.load(path)
+        row, tick = clip(record.episode, start, rng)
+        opt.zero_grad(set_to_none=True)
+        stats = train_episode(model, processor, Recorded(record.root, row),
+                              flow_weight=args.flow_weight, travel=True)
+        grad = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+        opt.step()
+        count += 1
+        print(json.dumps(dict(start_step=count, suite=row["suite"], task=row["task"],
+                              tick=tick, grad=grad.item(), **stats)), flush=True)
+        if count % 256 == 0:
+            probe(model, processor, tasks, count)
+    probe(model, processor, tasks, count)
+    return count
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "video", "data", "out"):
@@ -178,10 +231,13 @@ def main():
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--resume", type=Path)
     p.add_argument("--init", type=Path, help="Start a new SFT phase from a completed unified adapter")
+    p.add_argument("--start-rounds", type=int, default=0)
     p.add_argument("--balance-motion", action="store_true")
     p.add_argument("--ground-resets", action="store_true")
     p.add_argument("--long-first", action="store_true", help="Start with a long X5 trajectory")
     args = p.parse_args()
+    if args.start_rounds < 0 or (args.start_rounds and (args.balance_motion or args.ground_resets or args.smoke)):
+        p.error("Use --start-rounds on full data without competing reweighting or reset objectives")
     if min(args.lr, args.flow_weight, args.epochs) <= 0:
         p.error("Expected positive loss weight, learning rate and epochs")
     tasks = dataset(args.data, smoke=args.smoke)
@@ -202,7 +258,14 @@ def main():
     model, processor = load_policy(args.model, args.video, init=args.init)
     options = dict(balance_motion=args.balance_motion, ground_resets=args.ground_resets)
     params = list(adapters(model).values())
-    opt = torch.optim.AdamW(params, lr=args.lr, foreach=False)
+    prefix_steps = 0
+    if args.start_rounds:
+        options["start_rounds"] = args.start_rounds
+        if not args.resume:
+            prefix_steps = start_training(model, processor, tasks, args, params)
+            save(model, args.out / "initialized.pt", stage="partial", steps=0, prefix_steps=prefix_steps,
+                 seed=args.seed, long_first=args.long_first, **options)
+    opt = torch.optim.AdamW(params, lr=args.lr * (.5 if args.start_rounds else 1.), foreach=False)
     print("trainable", sum(v.numel() for v in params), flush=True)
     step = 0
     if args.resume:
@@ -212,6 +275,9 @@ def main():
             raise ValueError("Training order must match the checkpoint")
         if any(history.get(k, False) != v for k, v in options.items()):
             raise ValueError("Mismatched training objective")
+        if history.get("start_rounds", 0) != args.start_rounds:
+            raise ValueError("Different initialization curriculum")
+        prefix_steps = history.get("prefix_steps", 0)
         step = history["steps"]
         if "optimizer" in history:
             opt.load_state_dict(history["optimizer"])
@@ -238,22 +304,25 @@ def main():
             print("begin", step, path, len(record.episode["actions"]), flush=True)
             opt.zero_grad(set_to_none=True)
             stats = train_episode(model, processor, record, flow_weight=args.flow_weight,
-                                  limit=5 if args.smoke else None, balance=balance, snapshots=args.ground_resets)
+                                  limit=5 if args.smoke else None, balance=balance, snapshots=args.ground_resets,
+                                  travel=bool(args.start_rounds))
             grad = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
             if grad.item() <= 0:
                 raise ValueError("No gradient")
             opt.step()
             if step % 16 == 0:
                 save(model, args.out / "partial.pt", stage="partial", steps=step, seed=args.seed,
-                     long_first=args.long_first, optimizer=opt.state_dict(), cpu_rng=torch.get_rng_state(),
+                     long_first=args.long_first, optimizer=opt.state_dict(), prefix_steps=prefix_steps, cpu_rng=torch.get_rng_state(),
                      cuda_rng=torch.cuda.get_rng_state_all(), **options)
             print(json.dumps(dict(peak_mib=[torch.cuda.max_memory_allocated(i) // 2**20
                                             for i in range(torch.cuda.device_count())], epoch=epoch, step=step, task=record.episode["task"],
                                   suite=record.episode["suite"], seconds=time.monotonic() - start,
                                   grad=grad.item(), **stats)), flush=True)
+        if args.start_rounds:
+            probe(model, processor, tasks, prefix_steps + step)
         name = "smoke" if args.smoke else f"sft-{epoch+1}"
         save(model, args.out / (name + ".pt"), stage=name, steps=step, seed=args.seed,
-             tasks=sorted(tasks), episodes=sum(map(len, tasks.values())) if not args.smoke else 1, **options)
+             prefix_steps=prefix_steps, tasks=sorted(tasks), episodes=sum(map(len, tasks.values())) if not args.smoke else 1, **options)
 
 
 if __name__ == "__main__":
