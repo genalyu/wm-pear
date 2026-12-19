@@ -97,18 +97,22 @@ def native(args, pairs, out):
               max_model_len=260096, max_num_seqs=4, max_num_batched_tokens=8192, gpu_memory_utilization=.90,
               enable_prefix_caching=True, limit_mm_per_prompt={"image": 3, "video": 0},
               enforce_eager=True, skip_mm_profiling=True, generation_config="vllm")
-    for think in (False, True):
+    experiments = [(False, False, False), (True, False, False)]
+    if args.factorial:
+        experiments = [(False, greedy, prefill) for greedy in (False, True) for prefill in ((False, True) if chunk else (False,))]
+    for think, greedy, prefill in experiments:
+        opening = '{"actions": [' if chunk and prefill else ""
         prompts, params = [], []
         for i, (name, obs, images, sha) in enumerate(pairs):
             text = prompt(tokenizer, name, obs, chunk)
             if not think:
                 if text.rstrip().endswith("<think>"):
                     text += "\n</think>\n\n"
-                text += "```json\n"
+                text += "```json\n" + opening
             initial = len(tokenizer.encode(text, add_special_tokens=False))
             initial += sum(im.width * im.height // 1024 - 1 for im in images)
             prompts.append(dict(prompt=text, multi_modal_data=dict(image=images)))
-            params.append(SamplingParams(temperature=1., top_p=.95, top_k=-1,
+            params.append(SamplingParams(temperature=0. if greedy else 1., top_p=1. if greedy else .95, top_k=-1,
                                          max_tokens=min(256000 if think else 2048, 260096 - initial),
                                          seed=1217+i, stop_token_ids=[248046, 248044]))
         for pair, answer in zip(pairs, llm.generate(prompts, params, use_tqdm=False)):
@@ -116,12 +120,15 @@ def native(args, pairs, out):
             result = answer.outputs[0]
             text = tokenizer.decode(result.token_ids, skip_special_tokens=False)
             if not think:
-                text = "```json\n" + text
+                text = "```json\n" + opening + text
             try:
                 actions = parse(text, family(name)[0].SCHEMA, chunk)
             except (ValueError, TypeError, KeyError, IndexError):
                 actions = []
-            log(out, obs, sha, args.mode + ("_native" if think else "_direct"), actions,
+            mode = args.mode + ("_native" if think else "_direct")
+            if args.factorial:
+                mode += ("_greedy" if greedy else "_sample") + ("_open" if prefill else "")
+            log(out, obs, sha, mode, actions,
                 generated=len(result.token_ids), stop=result.finish_reason)
 
 
@@ -138,7 +145,14 @@ def constrained(args, pairs, out):
     model, processor = load_policy(args.model, args.video)
     write = model.model.n0.write.weight
     with torch.no_grad():
-        for mode in ("base_one", "base_four", "sft_four", "lora_four", "video_four"):
+        modes = ("base_one", "base_four", "sft_four", "lora_four", "video_four")
+        if args.factorial:
+            modes = tuple(prefix + suffix for prefix in ("base_one", "base_four", "sft_four")
+                          for suffix in ("", "_sample", "_sign", "_sign_sample"))
+            for s in (' -', ' ', '"x": -10.0', '"x": 10.0', '{"actions": [{"arm": {"x": 0.0'):
+                t = processor.tokenizer
+                print(s, [t.decode([k]) for k in t.encode(s, add_special_tokens=False)], flush=True)
+        for mode in modes:
             if mode == "sft_four":
                 restore(model, args.checkpoint)
                 projection = write.clone()
@@ -160,7 +174,8 @@ def constrained(args, pairs, out):
                 model_input = torch.from_numpy(np.stack([np.asarray(im) for im in images]))[None]
                 frames = [dict(tick=0, rgb=model_input)]
                 policy = EpisodePolicy(model, processor, name, obs["instruction"])
-                if mode == "base_one":
+                policy.transcript.codec.joint_sign = "_sign" in mode
+                if mode.startswith("base_one"):
                     def single(tick, frames, state):
                         text = prompt(processor.tokenizer, name, obs, False)
                         if text.rstrip().endswith("<think>"):
@@ -171,7 +186,10 @@ def constrained(args, pairs, out):
                         n = data["input_ids"].size(1)
                         return data, Event(0, n, n, frames, len(images))
                     policy.transcript.prefix = single
-                action, lp, _ = policy.act(frames, obs["state"])
+                sampling = mode.endswith("_sample")
+                generator = torch.Generator(device=policy.device).manual_seed(1217+i)
+                action, lp, _ = policy.act(frames, obs["state"], temperature=float(sampling),
+                                           generator=generator if sampling else None)
                 log(out, obs, sha, mode, [action], mean_logp=lp.mean().item())
                 del policy
 
@@ -181,6 +199,7 @@ def main():
     for name in ("model", "video", "checkpoint", "validation", "out"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--mode", choices=("single", "four", "constrained"), required=True)
+    p.add_argument("--factorial", action="store_true")
     args = p.parse_args()
     with args.checkpoint.open("rb") as f:
         version = hashlib.file_digest(f, "sha256").hexdigest()

@@ -50,6 +50,7 @@ class ActionCodec:
         self.schema = controller.SCHEMA
         self.precision = controller.DECIMAL_N_BY_QUANTITY
         self.alphabet = {}
+        self.joint_sign = False
         for c in "-0123456789.":
             ids = self.encode(c)
             if len(ids) != 1 or tokenizer.decode(ids) != c:
@@ -87,7 +88,7 @@ class ActionCodec:
         for i, (part, quantities) in enumerate(self.schema.items()):
             for j, key in enumerate(quantities):
                 prefix = ", " if j else ("{" if not i else "}, ") + json.dumps(part) + ": {"
-                ids.extend(self.encode(prefix + json.dumps(key) + ": "))
+                ids.extend(self.encode(prefix + json.dumps(key) + (":" if self.joint_sign else ": ")))
                 decimals = self.precision[key]
                 teacher = []
                 if action is not None:
@@ -97,9 +98,22 @@ class ActionCodec:
                         raise ValueError(f"Value outside PEAR precision or range: {part}.{key}={v}")
                     teacher = list(number)
                 start = len(decisions)
-                first = choose("-" + digits)
-                if first == "-":
+                if self.joint_sign:
+                    for marker in (" ", " -"):
+                        token = self.encode(marker)
+                        if len(token) != 1 or self.tok.decode(token) != marker:
+                            raise ValueError("Expected separate whitespace and signed whitespace tokens")
+                        self.alphabet[marker] = token[0]
+                    if action is not None:
+                        teacher.insert(0, " -" if teacher[0] == "-" else " ")
+                        if teacher[0] == " -":
+                            teacher.pop(1)
+                    choose((" ", " -"))
                     first = choose(digits)
+                else:
+                    first = choose("-" + digits)
+                    if first == "-":
+                        first = choose(digits)
                 if first == "0" or choose("." + digits) != ".":
                     ids.append(self.alphabet["."])
                     if action is not None and teacher.pop(0) != ".":
