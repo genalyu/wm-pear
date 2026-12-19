@@ -20,6 +20,14 @@ class SceneAssets(unittest.TestCase):
         with patch.object(Path, "read_text", return_value=json.dumps(data)), self.assertRaises(ValueError):
             dependencies(Path("Assets"), tasks, (2, 3))
 
+    def test_external_actor_paths(self):
+        actors = {"imitate_sorting_sequence", "make_kong", "play_tic_tac_toe"}
+        tasks = dict.fromkeys(actors | {f"task_{i}" for i in range(51)}, 4)
+        layout = json.dumps({"Room": {"default": "Simple_Room_blue"}})
+        with patch.object(Path, "read_text", return_value=layout):
+            folders = dependencies(Path("Assets"), tasks, (0, 1))
+        self.assertEqual(set(folders), {"Room/Simple_Room_blue"} | {"Traj/RoboDojo/" + s for s in actors})
+
     def test_reject_missing_or_wrong_tree(self):
         data = {"Data": {"Files": []}, "TotalCount": 0}
         with patch("pear.envs.robodojo.layout_assets.retry", return_value=data), self.assertRaises(ValueError):

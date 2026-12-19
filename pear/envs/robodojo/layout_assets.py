@@ -1,4 +1,4 @@
-"""Stage official X5 room and material dependencies before starting either policy."""
+"""Stage official X5 scene and simulator animation dependencies before starting either policy."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +18,10 @@ DATASET = "RoboDojo-Benchmark/RoboDojo"
 def dependencies(root, tasks, ids):
     if len(tasks) != 54 or min(tasks.values()) < 4:
         raise ValueError("Expected all 54 X5 tasks")
-    folders = set()
+    # These are external actors in the simulator. They are never supplied to the policy.
+    folders = {"Traj/RoboDojo/" + task for task in (
+        "imitate_sorting_sequence", "make_kong", "play_tic_tac_toe"
+    ) if task in tasks}
     for task in sorted(tasks):
         if not re.fullmatch(r"\w+", task):
             raise ValueError("Invalid task name")
@@ -128,7 +131,7 @@ def main():
     manifest = json.dumps(files, sort_keys=True).encode()
     digest = hashlib.sha256(manifest).hexdigest()
     if args.expected and digest != args.expected:
-        raise ValueError("Official room/material manifest changed")
+        raise ValueError("Official scene manifest changed")
     print("layout assets", len(folders), len(files), digest, flush=True)
     downloaded = stage(args.root, files)
     args.manifest.write_bytes(manifest)
