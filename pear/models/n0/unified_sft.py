@@ -84,6 +84,7 @@ def save(model, path, **meta):
     if not params or any("tactile" in k for k in params):
         raise ValueError("Invalid trainable set")
     tmp = path.with_suffix(".partial")
+    meta["native_actions"] = getattr(model, "native_actions", False)
     torch.save(dict(base=BASE, video_only=True, meta=meta, params=params), tmp)
     tmp.replace(path)
 
@@ -99,6 +100,7 @@ def restore(model, path):
         if value.shape != param.shape or value.dtype != param.dtype:
             raise ValueError(key)
         param.copy_(value)
+    model.native_actions = ckpt["meta"].get("native_actions", False)
     return ckpt["meta"]
 
 
@@ -231,6 +233,7 @@ def main():
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--resume", type=Path)
     p.add_argument("--init", type=Path, help="Start a new SFT phase from a completed unified adapter")
+    p.add_argument("--native-actions", action="store_true", help="Use the native tokenizer for the complete JSON sequence")
     p.add_argument("--start-rounds", type=int, default=0)
     p.add_argument("--balance-motion", action="store_true")
     p.add_argument("--ground-resets", action="store_true")
@@ -256,6 +259,19 @@ def main():
         if not info["stage"].startswith("sft-") or set(map(tuple, info["tasks"])) != REQUIRED:
             raise ValueError("Expected a completed unified SFT")
     model, processor = load_policy(args.model, args.video, init=args.init)
+    if args.init and model.native_actions != args.native_actions:
+        raise ValueError("Cannot silently change action tokenization when initializing an adapter")
+    model.native_actions = args.native_actions
+    if args.native_actions:
+        from .segment import ActionCodec, family, verify_chunk
+        for suite in sorted({k[0] for k in tasks}):
+            candidates = (Recorded.load(p).episode["actions"] for k, paths in tasks.items() if k[0] == suite for p in paths)
+            actions = next((a for a in candidates if len(a) >= 4), None)
+            if actions is None:
+                raise ValueError(f"No complete four-segment example for {suite}")
+            codec = ActionCodec(processor.tokenizer, family("robodojo" if suite == "robodojo" else "libero")[0])
+            verify_chunk(codec, actions[:4])
+            print("native chunk verified", suite, flush=True)
     options = dict(balance_motion=args.balance_motion, ground_resets=args.ground_resets)
     params = list(adapters(model).values())
     prefix_steps = 0
@@ -270,6 +286,8 @@ def main():
     step = 0
     if args.resume:
         history = restore(model, args.resume)
+        if model.native_actions != args.native_actions:
+            raise ValueError("Mismatched action tokenization")
         if (history["stage"] != "partial" or history["seed"] != args.seed or args.smoke
                 or args.long_first != history.get("long_first", False)):
             raise ValueError("Training order must match the checkpoint")

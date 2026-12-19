@@ -84,7 +84,7 @@ class EpisodePolicy:
     def __init__(self, model, processor, name, instruction):
         self.model = model
         self.device = model.get_input_embeddings().weight.device
-        self.transcript = Transcript(processor, name, instruction)
+        self.transcript = Transcript(processor, name, instruction, native=getattr(model, "native_actions", False))
         self.session = Session(model.model.n0)
         self.instruction = instruction
         self.position = 0
