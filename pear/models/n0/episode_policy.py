@@ -105,7 +105,7 @@ class EpisodePolicy:
         data["logits_to_keep"] = keep
         return data
 
-    def replay(self, frames, state, action, *, targets=None, temperature=1., contrast=False, previous=None):
+    def replay(self, frames, state, action, *, targets=None, temperature=1., contrast=False, previous=None, reference=None):
         stream = self.session
         data, event, decisions = self.transcript.teacher(stream.tick, frames, state, action)
         keep = torch.tensor([event.prefix + d.position - 1 for d in decisions], device=self.device)
@@ -124,7 +124,7 @@ class EpisodePolicy:
         scored = score(result.logits, decisions, temperature), losses[0] if losses else None
         if contrast:
             from .contrast import contrast_loss
-            penalty = contrast_loss(result.logits, decisions, self.transcript.codec, action, previous)
+            penalty = contrast_loss(result.logits, decisions, self.transcript.codec, action, previous, reference)
             return scored + (penalty,)
         return scored
 

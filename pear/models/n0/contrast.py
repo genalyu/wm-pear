@@ -15,7 +15,7 @@ def symbols(value, decimals):
     return [" -" if negative else " ", *number]
 
 
-def rivals(codec, decisions, action, previous):
+def rivals(codec, decisions, action, previous, reference=None):
     if not codec.joint_sign:
         raise ValueError("Contrast requires native number tokens")
     offset = 0
@@ -30,15 +30,10 @@ def rivals(codec, decisions, action, previous):
                 d = decisions[offset+i]
                 if d.choices[d.selected] != codec.alphabet[symbol]:
                     raise ValueError("Teacher decision mismatch")
-            # No incentive to leave a hold if the demonstration also holds.
-            alternatives = []
-            if key in ("x", "y", "z") and abs(value) >= .2:
-                alternatives += [math.copysign(x, value) for x in (0., .1)]
-            if previous is not None:
-                prior = previous[part][key]
-                # Ignore small changes, especially rounding noise near contact.
-                if abs(prior - value) >= (.05 if key in ("roll", "pitch", "yaw") else .4):
-                    alternatives.append(prior)
+            # Both rivals are measured commands. Repeated targets, including
+            # stable gripper holds, receive no penalty for matching themselves.
+            alternatives = [other[part][key] for other in (previous, reference)
+                            if other is not None and other[part][key] != value]
             seen = set()
             for alternative in alternatives:
                 for i, (a, b) in enumerate(zip(target, symbols(alternative, digits))):
@@ -57,10 +52,10 @@ def rivals(codec, decisions, action, previous):
         raise ValueError("Extra teacher symbols")
 
 
-def contrast_loss(logits, decisions, codec, action, previous):
+def contrast_loss(logits, decisions, codec, action, previous, reference=None):
     # Only compare at an identical prefix. Subsequent logits are conditioned on
     # the teacher continuation, and cannot score an alternate history.
-    pairs = list(rivals(codec, decisions, action, previous))
+    pairs = list(rivals(codec, decisions, action, previous, reference))
     if not pairs:
         return logits.new_zeros((), dtype=torch.float32)
     rows, negatives = zip(*pairs)
@@ -70,3 +65,14 @@ def contrast_loss(logits, decisions, codec, action, previous):
     rival = logits[0, idx[0], idx[2]].float()
     fields = len(codec.field_sizes)
     return torch.nn.functional.softplus(rival - correct).sum() / fields
+
+
+def reference_action(actions, index):
+    """A matched negative from the other half of this training demonstration.
+
+    This half-cycle permutation preserves the empirical distribution exactly.
+    Reference numbers are loss labels only. They never enter the session.
+    """
+    if not 0 <= index < len(actions):
+        raise IndexError(index)
+    return actions[(index + len(actions) // 2) % len(actions)]

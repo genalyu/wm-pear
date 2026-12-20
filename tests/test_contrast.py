@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from pear.models.n0.segment import ActionCodec
-from pear.models.n0.contrast import contrast_loss, rivals
+from pear.models.n0.contrast import contrast_loss, rivals, reference_action
 
 
 class Tokenizer:
@@ -37,14 +37,23 @@ class TestContrast(unittest.TestCase):
         _, _, ds = self.codec.run(action)
         pairs = list(rivals(self.codec, ds, action, last))
         # A one-digit vs two-digit number diverges at the decimal decision.
-        self.assertEqual(set(pairs), {(2, 48), (2, 49), (0, 32), (4, 48), (5, 46),
-                                      (8, 48), (9, 50), (11, 126), (15, 126)})
+        self.assertEqual(set(pairs), {(0, 32), (5, 46), (9, 50), (11, 126), (15, 126)})
         logits = torch.zeros(1, len(ds), 128, requires_grad=True)
         loss = contrast_loss(logits, ds, self.codec, action, last)
         loss.backward()
         for i, token in pairs:
             self.assertGreater(logits.grad[0, i, token].item(), 0.)
             self.assertLess(logits.grad[0, i, ds[i].choices[ds[i].selected]].item(), 0.)
+
+    def test_matched_distribution(self):
+        for n in (1, 4, 5, 103):
+            xs = [self.action(i / 10.) for i in range(n)]
+            refs = [reference_action(xs, i) for i in range(n)]
+            self.assertCountEqual(xs, refs)
+            for i, item in enumerate(xs):
+                _, _, ds = self.codec.run(item)
+                self.assertEqual(list(rivals(self.codec, ds, item, item, item)), [])
+                self.assertEqual(len(list(rivals(self.codec, ds, item, None, refs[i]))), int(n > 1))
 
     def test_both_signs(self):
         for first in (False, True):

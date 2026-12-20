@@ -127,8 +127,9 @@ def dataset(root, *, smoke=False):
     return tasks
 
 
-def train_episode(model, processor, record, *, flow_weight, limit=None, balance=None, snapshots=False, travel=False, contrast=0.):
+def train_episode(model, processor, record, *, flow_weight, limit=None, balance=None, snapshots=False, travel=False, contrast=0., demo=None, first_index=0):
     from .start_chunks import translation_loss
+    from .contrast import reference_action
     row = record.episode
     family = "robodojo" if row["suite"] == "robodojo" else "libero"
     policy = EpisodePolicy(model, processor, family, row["instruction"])
@@ -145,7 +146,9 @@ def train_episode(model, processor, record, *, flow_weight, limit=None, balance=
         frames, state = record.observation(clock, t)
         labels = record.future(clock, t)
         if contrast:
-            logp, flow, penalty = policy.replay(frames, state, action, targets=labels, contrast=True, previous=prev)
+            reference = reference_action(demo if demo is not None else row["actions"], first_index + i)
+            logp, flow, penalty = policy.replay(frames, state, action, targets=labels, contrast=True,
+                                                previous=prev, reference=reference)
             ranking += penalty.item() / n
         else:
             logp, flow = policy.replay(frames, state, action, targets=labels)
@@ -218,7 +221,8 @@ def start_training(model, processor, tasks, args, params):
         row, tick = clip(record.episode, start, rng)
         opt.zero_grad(set_to_none=True)
         stats = train_episode(model, processor, Recorded(record.root, row),
-                              flow_weight=args.flow_weight, travel=True, contrast=args.contrast)
+                              flow_weight=args.flow_weight, travel=True, contrast=args.contrast,
+                              demo=record.episode['actions'], first_index=tick // row['segment'])
         grad = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
         opt.step()
         count += 1
@@ -286,6 +290,7 @@ def main():
     options = dict(balance_motion=args.balance_motion, ground_resets=args.ground_resets)
     if args.contrast:
         options["contrast"] = args.contrast
+        options["rivals"] = "previous-half-cycle"
     params = list(adapters(model).values())
     prefix_steps = 0
     if args.start_rounds:
