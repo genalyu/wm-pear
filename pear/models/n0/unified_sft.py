@@ -127,7 +127,7 @@ def dataset(root, *, smoke=False):
     return tasks
 
 
-def train_episode(model, processor, record, *, flow_weight, limit=None, balance=None, snapshots=False, travel=False):
+def train_episode(model, processor, record, *, flow_weight, limit=None, balance=None, snapshots=False, travel=False, contrast=0.):
     from .start_chunks import translation_loss
     row = record.episode
     family = "robodojo" if row["suite"] == "robodojo" else "libero"
@@ -136,6 +136,7 @@ def train_episode(model, processor, record, *, flow_weight, limit=None, balance=
     clock = policy.session.clock
     nflow = sum(bool(clock.targets(t)) and clock.targets(t)[-1] < len(row["frames"])
                 for t in range(0, n * clock.segment, clock.segment))
+    ranking = 0.
     ce, video, weighted, aux = 0., 0., 0., 0.
     starts = (n + clock.segments - 1) // clock.segments - 1
     prev = None
@@ -143,11 +144,18 @@ def train_episode(model, processor, record, *, flow_weight, limit=None, balance=
         t = i * clock.segment
         frames, state = record.observation(clock, t)
         labels = record.future(clock, t)
-        logp, flow = policy.replay(frames, state, action, targets=labels)
+        if contrast:
+            logp, flow, penalty = policy.replay(frames, state, action, targets=labels, contrast=True, previous=prev)
+            ranking += penalty.item() / n
+        else:
+            logp, flow = policy.replay(frames, state, action, targets=labels)
         ce -= logp.mean().item() / n
         loss = (translation_loss(logp, policy.transcript.codec, action) if travel else
                 action_loss(logp, policy.transcript.codec, action, prev, balance)) / n
         weighted += loss.item()
+        if contrast:
+            loss = loss + penalty * (contrast / n)
+            del penalty
         prev = action
         if flow is not None:
             video += flow.item() / nflow
@@ -168,7 +176,7 @@ def train_episode(model, processor, record, *, flow_weight, limit=None, balance=
             (.5 * extra).backward()
             del extra, lp, reset
     return dict(segments=n, forecasts=nflow, numeric_ce=ce, weighted_ce=weighted,
-                reset_ce=aux, video_loss=video)
+                reset_ce=aux, video_loss=video, contrast_loss=ranking)
 
 
 @torch.no_grad()
@@ -210,7 +218,7 @@ def start_training(model, processor, tasks, args, params):
         row, tick = clip(record.episode, start, rng)
         opt.zero_grad(set_to_none=True)
         stats = train_episode(model, processor, Recorded(record.root, row),
-                              flow_weight=args.flow_weight, travel=True)
+                              flow_weight=args.flow_weight, travel=True, contrast=args.contrast)
         grad = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
         opt.step()
         count += 1
@@ -238,7 +246,10 @@ def main():
     p.add_argument("--balance-motion", action="store_true")
     p.add_argument("--ground-resets", action="store_true")
     p.add_argument("--long-first", action="store_true", help="Start with a long X5 trajectory")
+    p.add_argument("--contrast", type=float, default=0., help="Weight for first differing numeric decisions")
     args = p.parse_args()
+    if not 0 <= args.contrast <= 10 or (args.contrast and not (args.start_rounds and args.native_actions)):
+        p.error("Contrast requires native actions and the chunk curriculum, with a weight in [0,10]")
     if args.start_rounds < 0 or (args.start_rounds and (args.balance_motion or args.ground_resets or args.smoke)):
         p.error("Use --start-rounds on full data without competing reweighting or reset objectives")
     if min(args.lr, args.flow_weight, args.epochs) <= 0:
@@ -273,6 +284,8 @@ def main():
             verify_chunk(codec, actions[:4])
             print("native chunk verified", suite, flush=True)
     options = dict(balance_motion=args.balance_motion, ground_resets=args.ground_resets)
+    if args.contrast:
+        options["contrast"] = args.contrast
     params = list(adapters(model).values())
     prefix_steps = 0
     if args.start_rounds:
@@ -293,6 +306,8 @@ def main():
             raise ValueError("Training order must match the checkpoint")
         if any(history.get(k, False) != v for k, v in options.items()):
             raise ValueError("Mismatched training objective")
+        if history.get("contrast", 0.) != args.contrast:
+            raise ValueError("Different contrast coefficient")
         if history.get("start_rounds", 0) != args.start_rounds:
             raise ValueError("Different initialization curriculum")
         prefix_steps = history.get("prefix_steps", 0)
@@ -323,7 +338,7 @@ def main():
             opt.zero_grad(set_to_none=True)
             stats = train_episode(model, processor, record, flow_weight=args.flow_weight,
                                   limit=5 if args.smoke else None, balance=balance, snapshots=args.ground_resets,
-                                  travel=bool(args.start_rounds))
+                                  travel=bool(args.start_rounds), contrast=args.contrast)
             grad = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
             if grad.item() <= 0:
                 raise ValueError("No gradient")

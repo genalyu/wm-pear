@@ -105,7 +105,7 @@ class EpisodePolicy:
         data["logits_to_keep"] = keep
         return data
 
-    def replay(self, frames, state, action, *, targets=None, temperature=1.):
+    def replay(self, frames, state, action, *, targets=None, temperature=1., contrast=False, previous=None):
         stream = self.session
         data, event, decisions = self.transcript.teacher(stream.tick, frames, state, action)
         keep = torch.tensor([event.prefix + d.position - 1 for d in decisions], device=self.device)
@@ -121,7 +121,12 @@ class EpisodePolicy:
                                 on_video=supervise if targets is not None else None)
         if (targets is not None) != bool(losses):
             raise ValueError("Unscheduled video labels")
-        return score(result.logits, decisions, temperature), losses[0] if losses else None
+        scored = score(result.logits, decisions, temperature), losses[0] if losses else None
+        if contrast:
+            from .contrast import contrast_loss
+            penalty = contrast_loss(result.logits, decisions, self.transcript.codec, action, previous)
+            return scored + (penalty,)
+        return scored
 
     @torch.no_grad()
     def act(self, frames, state, *, temperature=0., generator=None, flow_steps=2):
