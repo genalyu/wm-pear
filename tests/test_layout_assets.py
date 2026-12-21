@@ -8,6 +8,15 @@ from pear.envs.robodojo.layout_assets import dependencies, listing, stage
 
 
 class SceneAssets(unittest.TestCase):
+    def test_external_actor(self):
+        for actor_task in ("imitate_sorting_sequence", "make_kong", "play_tic_tac_toe"):
+            tasks = {f"task_{i}": 4 for i in range(53)}
+            tasks[actor_task] = 4
+            with patch.object(Path, "read_text", return_value='{"Room":{"default":"Simple_Room"}}'):
+                for ids in ((0, 1), (2, 3)):
+                    self.assertEqual(dependencies(Path("Assets"), tasks, ids),
+                                     ["Robots/franka", "Room/Simple_Room", "Traj/RoboDojo/" + actor_task])
+
     def test_layout(self):
         tasks = {f"task_{i}": 4 for i in range(54)}
         data = {"Room": {"default": "Simple_Room_azure"}, "Table": {"default": "material_0016"},
@@ -26,7 +35,7 @@ class SceneAssets(unittest.TestCase):
         layout = json.dumps({"Room": {"default": "Simple_Room_blue"}})
         with patch.object(Path, "read_text", return_value=layout):
             folders = dependencies(Path("Assets"), tasks, (0, 1))
-        self.assertEqual(set(folders), {"Room/Simple_Room_blue"} | {"Traj/RoboDojo/" + s for s in actors})
+        self.assertEqual(set(folders), {"Room/Simple_Room_blue", "Robots/franka"} | {"Traj/RoboDojo/" + s for s in actors})
 
     def test_reject_missing_or_wrong_tree(self):
         data = {"Data": {"Files": []}, "TotalCount": 0}

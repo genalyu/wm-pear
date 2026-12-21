@@ -22,6 +22,10 @@ def dependencies(root, tasks, ids):
     folders = {"Traj/RoboDojo/" + task for task in (
         "imitate_sorting_sequence", "make_kong", "play_tic_tac_toe"
     ) if task in tasks}
+    if folders:
+        # The scripted second robot loads its own model and configuration
+        # even when the policy only controls the two X5 arms.
+        folders.add("Robots/franka")
     for task in sorted(tasks):
         if not re.fullmatch(r"\w+", task):
             raise ValueError("Invalid task name")
